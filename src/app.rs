@@ -2431,4 +2431,283 @@ mod tests {
         app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(!app.git.modal.open);
     }
+
+    #[test]
+    #[ignore = "stress benchmark: run with `cargo test --release bench_vcode_stress -- --ignored --nocapture`"]
+    fn bench_vcode_stress() {
+        use crate::shared::fuzzy::fuzzy_match;
+        use std::fs;
+
+        fn read_proc_kb(key: &str) -> f64 {
+            let Ok(status) = fs::read_to_string("/proc/self/status") else {
+                return 0.0;
+            };
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix(key) {
+                    let kb: f64 = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0.0);
+                    return kb / 1024.0;
+                }
+            }
+            0.0
+        }
+
+        let tmp_root = std::env::temp_dir().join(format!("vcode_bench_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_root);
+        fs::create_dir_all(tmp_root.join("contracts")).expect("mkdir contracts");
+        fs::create_dir_all(tmp_root.join("programs")).expect("mkdir programs");
+        fs::create_dir_all(tmp_root.join("src")).expect("mkdir src");
+
+        // Build realistic ~500-line Solidity, Rust/Anchor, and TypeScript templates.
+        let mut sol_tpl = String::from(
+            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.28;\n\ncontract VaultBench {\n    uint256 public totalDeposits;\n    mapping(address => uint256) public balances;\n",
+        );
+        for i in 0..82 {
+            sol_tpl.push_str(&format!(
+                "    /// @notice Deposit tranche {i}\n    function deposit_{i}(uint256 amount) external payable {{\n        require(msg.sender != address(0), \"zero\");\n        balances[msg.sender] += amount;\n        totalDeposits += amount;\n    }}\n"
+            ));
+        }
+        sol_tpl.push_str("}\n");
+
+        let mut rs_tpl = String::from(
+            "use anchor_lang::prelude::*;\n\n#[account]\npub struct VaultState {\n    pub authority: Pubkey,\n    pub total: u64,\n    pub bump: u8,\n}\n\n",
+        );
+        for i in 0..80 {
+            rs_tpl.push_str(&format!(
+                "pub fn process_batch_{i}(amount: u64, fee: u64) -> Result<u64> {{\n    let next = amount.checked_add(fee).unwrap_or(0);\n    msg!(\"batch {i}: {{}}\", next);\n    Ok(next)\n}}\n"
+            ));
+        }
+
+        let mut ts_tpl = String::from("export interface Order { id: string; amount: bigint; }\n");
+        for i in 0..100 {
+            ts_tpl.push_str(&format!(
+                "export function computeOrder_{i}(order: Order): bigint {{\n  const fee = order.amount / 100n;\n  return order.amount + fee;\n}}\n"
+            ));
+        }
+
+        // Write 250 files (total ~110k+ lines, ~4.5 MB on disk).
+        let mut file_paths = Vec::with_capacity(250);
+        for i in 0..250 {
+            let (path, content) = match i % 3 {
+                0 => (
+                    tmp_root.join(format!("contracts/Vault_{i:03}.sol")),
+                    &sol_tpl,
+                ),
+                1 => (tmp_root.join(format!("programs/vault_{i:03}.rs")), &rs_tpl),
+                _ => (tmp_root.join(format!("src/service_{i:03}.ts")), &ts_tpl),
+            };
+            fs::write(&path, content).expect("write bench file");
+            file_paths.push(path);
+        }
+
+        println!("\n================ VCODE REAL BENCHMARK (RELEASE) ================");
+        let rss_before_app = read_proc_kb("VmRSS:");
+
+        // 1. Cold Workbench boot (App::new + initial frame).
+        let t_boot = Instant::now();
+        let mut app = App::new(
+            tmp_root.clone(),
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Nerd),
+            Some(false),
+        );
+        app.config.lint_on_save = false;
+        app.config.git_blame = false;
+        let backend = TestBackend::new(140, 42);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("boot frame");
+        let boot_ms = t_boot.elapsed().as_secs_f64() * 1000.0;
+        let rss_idle = read_proc_kb("VmRSS:");
+        println!(
+            "[1] Workbench Boot (App + Syntect + Explorer + 1st frame): {:.2} ms | RSS: {:.2} MB (delta +{:.2} MB)",
+            boot_ms,
+            rss_idle,
+            (rss_idle - rss_before_app).max(0.0)
+        );
+
+        // 2. Multi-file open scaling (10 -> 50 -> 100 -> 250 open tabs simultaneously).
+        let checkpoints = [10usize, 50, 100, 250];
+        let mut opened = 0usize;
+        let mut total_lines = 0usize;
+        let t_multi_all = Instant::now();
+        for &target in &checkpoints {
+            let t_step = Instant::now();
+            while opened < target {
+                app.open_file(&file_paths[opened], None);
+                if let Some(d) = app.editor.active_doc() {
+                    total_lines += d.line_count();
+                }
+                opened += 1;
+            }
+            terminal.draw(|f| app.render(f)).expect("multi frame");
+            let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+            let rss_now = read_proc_kb("VmRSS:");
+            println!(
+                "[2] Multi-file ({target:>3} tabs open, {total_lines:>6} lines): +{step_ms:.2} ms (cum {:.2} ms) | RSS: {rss_now:.2} MB",
+                t_multi_all.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+
+        // 3. Batch Find & Replace across 50 open tabs + Save All!
+        let mut total_replaced_multi = 0usize;
+        let t_batch_multi = Instant::now();
+        for idx in 0..50 {
+            app.editor.active = idx;
+            app.editor.open_replace();
+            app.editor.find.query = "amount".to_string();
+            app.editor.find.replacement = "valueWei".to_string();
+            app.editor.refresh_find();
+            total_replaced_multi += app.editor.find_replace_all();
+        }
+        let batch_replace_ms = t_batch_multi.elapsed().as_secs_f64() * 1000.0;
+        let t_save_all = Instant::now();
+        let save_res = app.editor.save_all();
+        let save_all_ms = t_save_all.elapsed().as_secs_f64() * 1000.0;
+        let rss_after_multi_batch = read_proc_kb("VmRSS:");
+        println!(
+            "[3] Batch Edit 50 files: replaced {total_replaced_multi} occurrences in {batch_replace_ms:.2} ms | save_all ({} files): {save_all_ms:.2} ms | RSS: {rss_after_multi_batch:.2} MB",
+            save_res.len()
+        );
+
+        // 4. Giant single Solidity file (10,000 lines) — Batch Replace + Undo + Redo + 10k sequential edits!
+        let giant_path = tmp_root.join("contracts/MegaVault.sol");
+        let mut giant_sol = String::with_capacity(500_000);
+        giant_sol.push_str(
+            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.28;\ncontract MegaVault {\n",
+        );
+        for i in 0..2000 {
+            giant_sol.push_str(&format!(
+                "    /// @notice Tranche {i}\n    function action_{i}(uint256 amount) external {{\n        require(msg.sender != address(0));\n        uint256 nextVal = amount + {i};\n    }}\n"
+            ));
+        }
+        giant_sol.push_str("}\n");
+        fs::write(&giant_path, &giant_sol).expect("write giant sol");
+
+        let t_open_giant = Instant::now();
+        app.open_file(&giant_path, None);
+        let open_giant_ms = t_open_giant.elapsed().as_secs_f64() * 1000.0;
+        let giant_lines = app.editor.active_doc().map_or(0, |d| d.line_count());
+
+        // Find & Replace All on 10,000-line file (4,000 matches of `amount`)
+        let t_find_giant = Instant::now();
+        app.editor.open_replace();
+        app.editor.find.query = "amount".to_string();
+        app.editor.find.replacement = "depositAmount".to_string();
+        app.editor.refresh_find();
+        let found_giant = app.editor.find.matches.len();
+        let find_giant_ms = t_find_giant.elapsed().as_secs_f64() * 1000.0;
+
+        let t_rep_giant = Instant::now();
+        let rep_giant = app.editor.find_replace_all();
+        let rep_giant_ms = t_rep_giant.elapsed().as_secs_f64() * 1000.0;
+
+        let t_undo = Instant::now();
+        let undone = app.editor.active_doc_mut().is_some_and(|d| d.undo());
+        let undo_ms = t_undo.elapsed().as_secs_f64() * 1000.0;
+
+        let t_redo = Instant::now();
+        let redone = app.editor.active_doc_mut().is_some_and(|d| d.redo());
+        let redo_ms = t_redo.elapsed().as_secs_f64() * 1000.0;
+        app.editor.find.close();
+
+        println!(
+            "[4] Giant .sol ({giant_lines} lines): open={open_giant_ms:.2} ms | find({found_giant})={find_giant_ms:.2} ms | replace_all({rep_giant})={rep_giant_ms:.2} ms | undo({undone})={undo_ms:.2} ms | redo({redone})={redo_ms:.2} ms"
+        );
+
+        // 5. 10,000 sequential buffer edits on the 10,000-line file.
+        let t_10k = Instant::now();
+        if let Some(doc) = app.editor.active_doc_mut() {
+            doc.goto_line(500);
+            for i in 0..10_000usize {
+                match i % 5 {
+                    0 => doc.insert_char('x'),
+                    1 => doc.insert_char('_'),
+                    2 => doc.backspace(),
+                    3 => doc.insert_char('1'),
+                    _ => doc.move_right(false),
+                }
+            }
+        }
+        let edits_10k_ms = t_10k.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[5] 10,000 sequential edits (10k-line rope): {edits_10k_ms:.2} ms ({:.2} µs/op · {:.0} ops/s)",
+            (edits_10k_ms * 1000.0) / 10_000.0,
+            10_000.0 / (edits_10k_ms / 1000.0).max(0.000_001)
+        );
+
+        // 6. Full TUI Render + Solidity Syntax Highlighting + 200 Scroll Frames (140x42).
+        app.dispatch(Action::MoveDocStart { select: false });
+        let t_first_sol = Instant::now();
+        terminal.draw(|f| app.render(f)).expect("first sol frame");
+        let first_sol_ms = t_first_sol.elapsed().as_secs_f64() * 1000.0;
+
+        let mut frame_times_ms = Vec::with_capacity(200);
+        for step in 0..200 {
+            let kind = if step < 120 {
+                MouseEventKind::ScrollDown
+            } else {
+                MouseEventKind::ScrollUp
+            };
+            let t_f = Instant::now();
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind,
+                column: 70,
+                row: 20,
+                modifiers: KeyModifiers::NONE,
+            }));
+            terminal.draw(|f| app.render(f)).expect("scroll frame");
+            frame_times_ms.push(t_f.elapsed().as_secs_f64() * 1000.0);
+        }
+        frame_times_ms.sort_by(|a, b| a.total_cmp(b));
+        let avg_ms: f64 = frame_times_ms.iter().sum::<f64>() / frame_times_ms.len() as f64;
+        let p95_ms = frame_times_ms[(frame_times_ms.len() * 95) / 100];
+        let max_ms = *frame_times_ms.last().unwrap_or(&0.0);
+        println!(
+            "[6] Solidity Highlight + 200 Scroll Frames (140x42): 1st={first_sol_ms:.2} ms | avg={avg_ms:.2} ms ({:.0} FPS) | p95={p95_ms:.2} ms | max={max_ms:.2} ms",
+            1000.0 / avg_ms.max(0.001)
+        );
+
+        // 7. Fuzzy Quick Open scoring across 10,000 workspace paths.
+        let paths_10k: Vec<String> = (0..10_000)
+            .map(|i| {
+                format!(
+                    "packages/module_{}/src/contracts/VaultManager_{i}.sol",
+                    i % 50
+                )
+            })
+            .collect();
+        let t_fuzzy = Instant::now();
+        let mut hits = 0usize;
+        for p in &paths_10k {
+            if fuzzy_match("vmgr99", p).is_some() {
+                hits += 1;
+            }
+        }
+        let fuzzy_ms = t_fuzzy.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[7] Fuzzy Quick Open (10,000 paths, query='vmgr99'): {fuzzy_ms:.2} ms ({hits} matches)"
+        );
+
+        // 8. Blockchain Web3 Static Audit across all 250 files (84 .sol + 83 .rs + 83 .ts).
+        let t_audit = Instant::now();
+        app.blockchain.analyze_workspace(&tmp_root);
+        let audit_ms = t_audit.elapsed().as_secs_f64() * 1000.0;
+        let findings = app.blockchain.findings.len();
+        println!(
+            "[8] Web3 Static Security + Storage/Rent Audit (251 files): {audit_ms:.2} ms ({findings} findings)"
+        );
+
+        let rss_end = read_proc_kb("VmRSS:");
+        let hwm_peak = read_proc_kb("VmHWM:");
+        println!(
+            "[9] Final Memory after 251 open tabs (~120k lines) + batch edits + audit: RSS={rss_end:.2} MB | Peak HWM={hwm_peak:.2} MB"
+        );
+        println!("================================================================\n");
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
 }
