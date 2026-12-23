@@ -8,6 +8,7 @@ use syntect::highlighting::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeId {
+    OneDarkPro,
     TokyoNight,
     VsCodeDarkPlus,
     CatppuccinMocha,
@@ -16,7 +17,8 @@ pub enum ThemeId {
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 5] = [
+    pub const ALL: [ThemeId; 6] = [
+        ThemeId::OneDarkPro,
         ThemeId::TokyoNight,
         ThemeId::VsCodeDarkPlus,
         ThemeId::CatppuccinMocha,
@@ -26,6 +28,7 @@ impl ThemeId {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::OneDarkPro => "One Dark Pro",
             Self::TokyoNight => "Tokyo Night (Neovim)",
             Self::VsCodeDarkPlus => "VS Code Dark+",
             Self::CatppuccinMocha => "Catppuccin Mocha",
@@ -36,16 +39,49 @@ impl ThemeId {
 
     pub fn next(self) -> Self {
         match self {
+            Self::OneDarkPro => Self::TokyoNight,
             Self::TokyoNight => Self::VsCodeDarkPlus,
             Self::VsCodeDarkPlus => Self::CatppuccinMocha,
             Self::CatppuccinMocha => Self::Dracula,
             Self::Dracula => Self::GruvboxDark,
-            Self::GruvboxDark => Self::TokyoNight,
+            Self::GruvboxDark => Self::OneDarkPro,
         }
     }
 
     pub fn palette(self) -> Theme {
         match self {
+            Self::OneDarkPro => Theme {
+                display_name: self.name().to_string(),
+                bg: Color::Rgb(40, 44, 52),
+                bg_sidebar: Color::Rgb(33, 37, 43),
+                bg_activity_bar: Color::Rgb(28, 31, 37),
+                bg_tab_bar: Color::Rgb(33, 37, 43),
+                bg_tab_active: Color::Rgb(40, 44, 52),
+                bg_cursor_line: Color::Rgb(44, 49, 60),
+                bg_selection: Color::Rgb(62, 68, 81),
+                bg_search_match: Color::Rgb(82, 90, 108),
+                bg_search_current: Color::Rgb(229, 192, 123),
+                bg_modal: Color::Rgb(33, 37, 43),
+                bg_modal_selected: Color::Rgb(50, 56, 68),
+                bg_status_bar: Color::Rgb(33, 37, 43),
+                bg_status_accent: Color::Rgb(97, 175, 239),
+                bg_status_secondary: Color::Rgb(50, 56, 68),
+                fg: Color::Rgb(171, 178, 191),
+                fg_dim: Color::Rgb(92, 99, 112),
+                fg_gutter: Color::Rgb(75, 82, 99),
+                fg_gutter_active: Color::Rgb(171, 178, 191),
+                fg_status_accent: Color::Rgb(24, 26, 31),
+                border: Color::Rgb(52, 58, 70),
+                border_focused: Color::Rgb(97, 175, 239),
+                accent: Color::Rgb(97, 175, 239),
+                accent_secondary: Color::Rgb(198, 120, 221),
+                git_added: Color::Rgb(152, 195, 121),
+                git_modified: Color::Rgb(229, 192, 123),
+                git_deleted: Color::Rgb(224, 108, 117),
+                match_highlight: Color::Rgb(209, 154, 102),
+                bracket_match_bg: Color::Rgb(72, 79, 96),
+                syntect_theme: "vcode-one-dark-pro".to_string(),
+            },
             Self::TokyoNight => Theme {
                 display_name: self.name().to_string(),
                 bg: Color::Rgb(26, 27, 38),
@@ -451,6 +487,106 @@ fn parse_hex_syntect(raw: &str) -> Option<SyntectColor> {
     match parse_hex_color(raw)? {
         Color::Rgb(r, g, b) => Some(SyntectColor { r, g, b, a: 255 }),
         _ => None,
+    }
+}
+
+/// Handcrafted authentic Atom / VS Code One Dark Pro syntax theme for `syntect`.
+pub fn builtin_one_dark_pro_syntect_theme() -> SyntectTheme {
+    let rules: &[(&str, &str, FontStyle)] = &[
+        (
+            "comment, punctuation.definition.comment",
+            "#5C6370",
+            FontStyle::ITALIC,
+        ),
+        (
+            "keyword, storage.type, storage.modifier, keyword.control",
+            "#C678DD",
+            FontStyle::empty(),
+        ),
+        (
+            "keyword.operator, punctuation.accessor",
+            "#56B6C2",
+            FontStyle::empty(),
+        ),
+        (
+            "entity.name.function, meta.function-call, support.function, variable.function",
+            "#61AFEF",
+            FontStyle::empty(),
+        ),
+        (
+            "entity.name.type, entity.name.struct, entity.name.enum, entity.name.class, entity.name.trait, support.type, support.class",
+            "#E5C07B",
+            FontStyle::empty(),
+        ),
+        (
+            "string, punctuation.definition.string, string.quoted",
+            "#98C379",
+            FontStyle::empty(),
+        ),
+        (
+            "constant.numeric, constant.language, constant.character, entity.other.attribute-name, variable.other.constant",
+            "#D19A66",
+            FontStyle::empty(),
+        ),
+        (
+            "variable.parameter, variable.other.member, entity.name.tag, variable.language",
+            "#E06C75",
+            FontStyle::empty(),
+        ),
+        (
+            "constant.character.escape, support.constant, entity.name.namespace",
+            "#56B6C2",
+            FontStyle::empty(),
+        ),
+        (
+            "markup.heading, entity.name.section",
+            "#E06C75",
+            FontStyle::BOLD,
+        ),
+        ("markup.bold", "#D19A66", FontStyle::BOLD),
+        ("markup.italic", "#C678DD", FontStyle::ITALIC),
+        (
+            "markup.inline.raw, markup.fenced_code",
+            "#98C379",
+            FontStyle::empty(),
+        ),
+    ];
+
+    let scopes = rules
+        .iter()
+        .filter_map(|&(scope_str, hex, style)| {
+            let selector = ScopeSelectors::from_str(scope_str).ok()?;
+            let fg = parse_hex_syntect(hex)?;
+            Some(ThemeItem {
+                scope: selector,
+                style: StyleModifier {
+                    foreground: Some(fg),
+                    background: None,
+                    font_style: if style.is_empty() { None } else { Some(style) },
+                },
+            })
+        })
+        .collect();
+
+    SyntectTheme {
+        name: Some("One Dark Pro".to_string()),
+        author: Some("vcode".to_string()),
+        settings: ThemeSettings {
+            foreground: Some(SyntectColor {
+                r: 171,
+                g: 178,
+                b: 191,
+                a: 255,
+            }),
+            background: Some(SyntectColor {
+                r: 40,
+                g: 44,
+                b: 52,
+                a: 255,
+            }),
+            ..ThemeSettings::default()
+        },
+        scopes,
     }
 }
 

@@ -29,7 +29,7 @@ fn default_true() -> bool {
 impl Default for UserConfig {
     fn default() -> Self {
         Self {
-            theme: "tokyo-night".to_string(),
+            theme: "one-dark".to_string(),
             custom_theme_path: None,
             icon_mode: "nerd".to_string(),
             error_lens: true,
@@ -77,16 +77,19 @@ impl UserConfig {
 
     pub fn theme_id(&self) -> ThemeId {
         match self.theme.as_str() {
+            "one-dark" => ThemeId::OneDarkPro,
+            "tokyo-night" => ThemeId::TokyoNight,
             "dark-plus" => ThemeId::VsCodeDarkPlus,
             "catppuccin" => ThemeId::CatppuccinMocha,
             "dracula" => ThemeId::Dracula,
             "gruvbox" => ThemeId::GruvboxDark,
-            _ => ThemeId::TokyoNight,
+            _ => ThemeId::OneDarkPro,
         }
     }
 
     pub fn set_builtin_theme(&mut self, id: ThemeId) {
         self.theme = match id {
+            ThemeId::OneDarkPro => "one-dark",
             ThemeId::TokyoNight => "tokyo-night",
             ThemeId::VsCodeDarkPlus => "dark-plus",
             ThemeId::CatppuccinMocha => "catppuccin",

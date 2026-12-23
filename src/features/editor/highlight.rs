@@ -6,6 +6,7 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::{Style as SyntectStyle, Theme as SyntectTheme, ThemeSet};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 
+use crate::core::theme::builtin_one_dark_pro_syntect_theme;
 use crate::features::editor::buffer::Document;
 
 /// Styled text segment for a single line.
@@ -40,9 +41,14 @@ impl Default for SyntaxHighlighter {
 
 impl SyntaxHighlighter {
     pub fn new() -> Self {
+        let mut theme_set = ThemeSet::load_defaults();
+        theme_set.themes.insert(
+            "vcode-one-dark-pro".to_string(),
+            builtin_one_dark_pro_syntect_theme(),
+        );
         Self {
             syntax_set: SyntaxSet::load_defaults_newlines(),
-            theme_set: ThemeSet::load_defaults(),
+            theme_set,
             cache: HashMap::new(),
         }
     }
