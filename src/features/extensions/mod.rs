@@ -146,6 +146,7 @@ impl ExtensionsState {
 
     pub fn rescan_installed(&mut self) {
         self.installed_ids.clear();
+        self.installed_ids.push("nimodo.media-viewer".to_string());
         self.installed_themes.clear();
         self.installed_icon_themes.clear();
 
@@ -852,6 +853,18 @@ fn curated_extensions() -> Vec<MarketplaceExtension> {
             bun_package: None,
             linter_tag: Some("solidity".to_string()),
             category: "Linter (Solidity)".to_string(),
+        },
+        MarketplaceExtension {
+            id: "nimodo.media-viewer".to_string(),
+            namespace: "nimodo".to_string(),
+            name: "media-viewer".to_string(),
+            display_name: "nimodo Media Viewer (Built-in Core)".to_string(),
+            description: "Integrated TrueColor viewer for PNG/JPG/WebP/BMP/ICO images, SVG preview + XML toggle (E), animated GIFs, and ffmpeg video playback inside nimodo.".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            download_url: None,
+            bun_package: None,
+            linter_tag: None,
+            category: "Built-in Core".to_string(),
         },
         MarketplaceExtension {
             id: "PKief.material-icon-theme".to_string(),

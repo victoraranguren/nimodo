@@ -20,6 +20,7 @@ src/
     ├── git/                 # Branch info, file statuses, GitLens inline blame, per-line gutter signs, Source Control & Unified Diff modal
     ├── integrated_terminal/ # Multi-session PTY terminal (`portable-pty` + `vt100`), aliases, 500-line scrollback, mouse selection & copy/paste
     ├── lsp/                 # Native JSON-RPC LSP client with incremental didChange, 80 ms debounce, UTF-16 mapping, completion, hover, definition
+    ├── media_viewer/        # Built-in TrueColor half-block viewer for Images, SVG (+ XML toggle), Animated GIFs, and Video (ffmpeg/ffprobe)
     ├── quick_open/          # Telescope-style Ctrl+P fuzzy finder & async cancelable Ctrl+Shift+F grep with Alt+R regex mode
     └── status_bar/          # Lualine + VS Code hybrid status bar with clickable mode, git, diagnostics, zoom, and theme pills
 ```

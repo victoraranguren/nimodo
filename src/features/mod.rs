@@ -7,5 +7,6 @@ pub mod extensions;
 pub mod git;
 pub mod integrated_terminal;
 pub mod lsp;
+pub mod media_viewer;
 pub mod quick_open;
 pub mod status_bar;

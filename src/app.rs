@@ -34,6 +34,7 @@ use crate::features::integrated_terminal::view::render_terminal;
 use crate::features::lsp::protocol::utf16_col_to_char;
 use crate::features::lsp::view::{render_completion_popup, render_hover_popup};
 use crate::features::lsp::{LspManager, LspUiEvent, extract_identifier_prefix};
+use crate::features::media_viewer::{MediaKind, MediaViewerState, detect_media_kind};
 use crate::features::quick_open::QuickOpenState;
 use crate::features::quick_open::view::render_quick_open;
 use crate::features::status_bar::view::{StatusBarGeometry, render_status_bar};
@@ -87,6 +88,7 @@ pub struct App {
     pub blockchain: BlockchainState,
     pub diagnostics: DiagnosticsState,
     pub lsp: LspManager,
+    pub media: MediaViewerState,
     pub terminal: IntegratedTerminal,
     pub bottom_panel: BottomPanelMode,
     pub bottom_area: Rect,
@@ -178,6 +180,7 @@ impl App {
             blockchain,
             diagnostics: DiagnosticsState::new(),
             lsp: LspManager::new(),
+            media: MediaViewerState::new(),
             terminal: IntegratedTerminal::new(),
             bottom_panel: BottomPanelMode::Hidden,
             bottom_area: Rect::default(),
@@ -217,6 +220,16 @@ impl App {
         }
 
         if self.git.take_blame_dirty() {
+            dirty = true;
+        }
+
+        if self.media.take_dirty() {
+            dirty = true;
+        }
+        if let Some(doc) = self.editor.active_doc()
+            && doc.media_preview
+            && self.media.tick_active(doc.path.as_deref())
+        {
             dirty = true;
         }
 
@@ -415,6 +428,7 @@ impl App {
                 frame,
                 split[0],
                 &mut self.editor,
+                &mut self.media,
                 &self.workspace_root,
                 &file_diags,
                 &web3_lenses,
@@ -464,6 +478,7 @@ impl App {
                 frame,
                 main_col,
                 &mut self.editor,
+                &mut self.media,
                 &self.workspace_root,
                 &file_diags,
                 &web3_lenses,
@@ -620,6 +635,9 @@ impl App {
             } else {
                 self.terminal.paste_text(text);
             }
+            return;
+        }
+        if self.editor.active_doc().is_some_and(|d| d.media_preview) {
             return;
         }
         if let Some(doc) = self.editor.active_doc_mut() {
@@ -846,7 +864,40 @@ impl App {
             return;
         }
 
-        // 7. Editor focus (100% modeless VS Code shortcuts).
+        // 7. Editor focus (Media Viewer controls or 100% modeless VS Code shortcuts).
+        if let Some(active_path) = self
+            .editor
+            .active_doc()
+            .filter(|d| d.media_preview)
+            .and_then(|d| d.path.clone())
+        {
+            if let Some(action) = map_global_shortcut(key) {
+                self.dispatch(action);
+                return;
+            }
+            self.handle_media_viewer_key(key, &active_path);
+            return;
+        }
+
+        // Toggle back to visual preview when editing an `.svg` file's XML source (`Alt+V`).
+        if alt
+            && !ctrl
+            && matches!(key.code, KeyCode::Char('v' | 'V'))
+            && let Some(path) = self
+                .editor
+                .active_doc()
+                .and_then(|d| d.path.clone())
+                .filter(|p| detect_media_kind(p) == Some(MediaKind::Svg))
+        {
+            if let Some(doc) = self.editor.active_doc_mut() {
+                doc.media_preview = true;
+            }
+            self.media.ensure_loaded(&path);
+            self.status
+                .notify("SVG Visual Preview (press E to edit XML)", ToastKind::Info);
+            return;
+        }
+
         if let Some(action) = map_editor_key(key) {
             self.dispatch(action);
         }
@@ -1606,6 +1657,21 @@ impl App {
                     return;
                 }
 
+                // 5c. Core Media Viewer clickable toolbar & canvas controls.
+                if let Some(active_path) = self
+                    .editor
+                    .active_doc()
+                    .filter(|d| d.media_preview)
+                    .and_then(|d| d.path.clone())
+                    && contains_point(self.editor.geometry.text_area, col, row)
+                {
+                    self.focus = Focus::Editor;
+                    if self.handle_media_viewer_click(&active_path, col, row) {
+                        return;
+                    }
+                    return;
+                }
+
                 // 6. Editor code canvas click (Ctrl+Click = LSP Go to Definition, Alt+Click = Multi-Cursor, Gutter = Git Diff).
                 if contains_point(self.editor.geometry.text_area, col, row) {
                     self.focus = Focus::Editor;
@@ -1728,6 +1794,19 @@ impl App {
                     && contains_point(self.bottom_area, col, row)
                 {
                     self.diagnostics.move_up();
+                } else if let Some(active_path) = self
+                    .editor
+                    .active_doc()
+                    .filter(|d| d.media_preview)
+                    .and_then(|d| d.path.clone())
+                {
+                    if let Some(entry) = self.media.get_mut(&active_path) {
+                        if entry.zoom_percent.is_some() {
+                            entry.pan(0, 6);
+                        } else {
+                            entry.zoom_in();
+                        }
+                    }
                 } else if let Some(doc) = self.editor.active_doc_mut() {
                     doc.scroll_viewport_by(-4);
                 }
@@ -1747,6 +1826,19 @@ impl App {
                     && contains_point(self.bottom_area, col, row)
                 {
                     self.diagnostics.move_down();
+                } else if let Some(active_path) = self
+                    .editor
+                    .active_doc()
+                    .filter(|d| d.media_preview)
+                    .and_then(|d| d.path.clone())
+                {
+                    if let Some(entry) = self.media.get_mut(&active_path) {
+                        if entry.zoom_percent.is_some() {
+                            entry.pan(0, -6);
+                        } else {
+                            entry.zoom_out();
+                        }
+                    }
                 } else if let Some(doc) = self.editor.active_doc_mut() {
                     doc.scroll_viewport_by(4);
                 }
@@ -2190,6 +2282,9 @@ impl App {
                         self.git.request_blame(&saved_path, true);
                     }
                     self.explorer.refresh();
+                    if detect_media_kind(&saved_path) == Some(MediaKind::Svg) {
+                        self.media.reload(&saved_path);
+                    }
                     if let Some(doc) = self.editor.active_doc_mut() {
                         self.lsp.notify_save(doc);
                     }
@@ -2214,6 +2309,11 @@ impl App {
             Action::SaveAll => {
                 let results = self.editor.save_all();
                 let saved = results.iter().filter(|r| r.is_ok()).count();
+                for path in results.iter().flatten() {
+                    if detect_media_kind(path) == Some(MediaKind::Svg) {
+                        self.media.reload(path);
+                    }
+                }
                 self.git.refresh_workspace(&self.workspace_root);
                 self.refresh_active_doc_git_diffs();
                 if self.config.git_blame
@@ -2728,37 +2828,200 @@ impl App {
         }
     }
 
+    fn handle_media_viewer_key(&mut self, key: KeyEvent, path: &Path) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl || alt {
+            return;
+        }
+        match key.code {
+            KeyCode::Char(' ') => {
+                if let Some(entry) = self.media.get_mut(path)
+                    && entry.kind.is_animated_capable()
+                {
+                    entry.toggle_play();
+                }
+            }
+            KeyCode::Left => {
+                if let Some(entry) = self.media.get_mut(path) {
+                    if entry.frame_count() > 1 {
+                        entry.step_frame(-1);
+                    } else {
+                        entry.pan(6, 0);
+                    }
+                }
+            }
+            KeyCode::Right => {
+                if let Some(entry) = self.media.get_mut(path) {
+                    if entry.frame_count() > 1 {
+                        entry.step_frame(1);
+                    } else {
+                        entry.pan(-6, 0);
+                    }
+                }
+            }
+            KeyCode::Up => {
+                if let Some(entry) = self.media.get_mut(path) {
+                    entry.pan(0, 6);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(entry) = self.media.get_mut(path) {
+                    entry.pan(0, -6);
+                }
+            }
+            KeyCode::Char('+' | '=') => {
+                if let Some(entry) = self.media.get_mut(path) {
+                    entry.zoom_in();
+                }
+            }
+            KeyCode::Char('-') => {
+                if let Some(entry) = self.media.get_mut(path) {
+                    entry.zoom_out();
+                }
+            }
+            KeyCode::Char('0') => {
+                if let Some(entry) = self.media.get_mut(path) {
+                    entry.reset_zoom();
+                }
+            }
+            KeyCode::Char('g' | 'G') => {
+                if let Some(entry) = self.media.get_mut(path) {
+                    entry.checkerboard = !entry.checkerboard;
+                }
+            }
+            KeyCode::Char('i' | 'I') => {
+                if let Some(entry) = self.media.get_mut(path) {
+                    entry.show_info = !entry.show_info;
+                }
+            }
+            KeyCode::Char('e' | 'E') => {
+                if detect_media_kind(path) == Some(MediaKind::Svg) {
+                    if let Some(doc) = self.editor.active_doc_mut() {
+                        doc.media_preview = false;
+                    }
+                    self.status.notify(
+                        "Editing SVG XML source (Alt+V to return to visual preview)",
+                        ToastKind::Info,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_media_viewer_click(&mut self, path: &Path, col: u16, row: u16) -> bool {
+        let geom = self.media.geometry.clone();
+        if contains_point(geom.play_btn_rect, col, row) {
+            if let Some(entry) = self.media.get_mut(path) {
+                entry.toggle_play();
+            }
+            return true;
+        }
+        if contains_point(geom.prev_btn_rect, col, row) {
+            if let Some(entry) = self.media.get_mut(path) {
+                entry.step_frame(-1);
+            }
+            return true;
+        }
+        if contains_point(geom.next_btn_rect, col, row) {
+            if let Some(entry) = self.media.get_mut(path) {
+                entry.step_frame(1);
+            }
+            return true;
+        }
+        if contains_point(geom.zoom_out_rect, col, row) {
+            if let Some(entry) = self.media.get_mut(path) {
+                entry.zoom_out();
+            }
+            return true;
+        }
+        if contains_point(geom.zoom_reset_rect, col, row) {
+            if let Some(entry) = self.media.get_mut(path) {
+                entry.reset_zoom();
+            }
+            return true;
+        }
+        if contains_point(geom.zoom_in_rect, col, row) {
+            if let Some(entry) = self.media.get_mut(path) {
+                entry.zoom_in();
+            }
+            return true;
+        }
+        if contains_point(geom.grid_btn_rect, col, row) {
+            if let Some(entry) = self.media.get_mut(path) {
+                entry.checkerboard = !entry.checkerboard;
+            }
+            return true;
+        }
+        if contains_point(geom.code_btn_rect, col, row)
+            && detect_media_kind(path) == Some(MediaKind::Svg)
+        {
+            if let Some(doc) = self.editor.active_doc_mut() {
+                doc.media_preview = false;
+            }
+            self.status.notify(
+                "Editing SVG XML source (Alt+V to return to visual preview)",
+                ToastKind::Info,
+            );
+            return true;
+        }
+        false
+    }
+
     fn open_file(&mut self, path: &Path, jump_line: Option<usize>) {
         match self.editor.open_file(path) {
             Ok(_) => {
                 self.focus = Focus::Editor;
-                if let Some(doc) = self.editor.active_doc_mut() {
-                    if let Some(ln) = jump_line {
-                        doc.goto_line(ln);
+                let media_kind = detect_media_kind(path);
+                if let Some(kind) = media_kind {
+                    self.media.ensure_loaded(path);
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("media");
+                    let hint = match kind {
+                        MediaKind::Svg => " (E: edit XML · +/-: zoom · G: grid)",
+                        MediaKind::Gif | MediaKind::Video => {
+                            " (Space: play/pause · ◀/▶: step · +/-: zoom)"
+                        }
+                        MediaKind::Image => " (+/-: zoom · 0: fit · G: grid · I: info)",
+                    };
+                    self.status
+                        .notify(format!("Media Viewer: {name}{hint}"), ToastKind::Info);
+                }
+
+                let is_binary_media = self.editor.active_doc().is_some_and(|d| d.is_binary_media);
+
+                if !is_binary_media {
+                    if let Some(doc) = self.editor.active_doc_mut() {
+                        if let Some(ln) = jump_line {
+                            doc.goto_line(ln);
+                        }
+                        doc.git_diffs = compute_line_diffs(path);
                     }
-                    doc.git_diffs = compute_line_diffs(path);
-                }
-                if self.config.git_blame && path.exists() {
-                    self.git.request_blame(path, false);
-                }
-                if let Some(doc_ref) = self.editor.active_doc() {
-                    self.lsp
-                        .ensure_document_opened(&self.workspace_root, doc_ref);
-                }
-                if self.config.lint_on_save && path.exists() {
-                    if self.blockchain.is_web3() {
-                        self.blockchain.analyze_workspace(&self.workspace_root);
+                    if self.config.git_blame && path.exists() {
+                        self.git.request_blame(path, false);
                     }
-                    self.diagnostics.trigger_lint(
-                        &self.workspace_root,
-                        path,
-                        &self.config.installed_linters,
-                        self.blockchain.is_web3(),
-                    );
+                    if let Some(doc_ref) = self.editor.active_doc() {
+                        self.lsp
+                            .ensure_document_opened(&self.workspace_root, doc_ref);
+                    }
+                    if self.config.lint_on_save && path.exists() {
+                        if self.blockchain.is_web3() {
+                            self.blockchain.analyze_workspace(&self.workspace_root);
+                        }
+                        self.diagnostics.trigger_lint(
+                            &self.workspace_root,
+                            path,
+                            &self.config.installed_linters,
+                            self.blockchain.is_web3(),
+                        );
+                    }
                 }
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-                self.status
-                    .notify(format!("Opened {name}"), ToastKind::Info);
+
+                if media_kind.is_none() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                    self.status
+                        .notify(format!("Opened {name}"), ToastKind::Info);
+                }
             }
             Err(e) => {
                 self.status.notify(e.to_string(), ToastKind::Error);
@@ -2767,7 +3030,18 @@ impl App {
     }
 
     fn close_tab_at(&mut self, idx: usize) {
+        let removed_path = self.editor.docs.get(idx).and_then(|d| d.path.clone());
         if let Some(title) = self.editor.close_tab(idx) {
+            if let Some(path) = removed_path {
+                let still_open = self
+                    .editor
+                    .docs
+                    .iter()
+                    .any(|d| d.path.as_deref() == Some(path.as_path()));
+                if !still_open {
+                    self.media.remove(&path);
+                }
+            }
             self.status
                 .notify(format!("Closed {title}"), ToastKind::Info);
         }
@@ -3760,5 +4034,141 @@ mod tests {
         println!("================================================================\n");
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn media_viewer_opens_png_gif_svg_renders_and_toggles_svg_code() {
+        use std::fs;
+        use std::thread;
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("nimodo_media_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        // 1. Create a real PNG image (16x16 gradient).
+        let png_path = tmp_dir.join("sample.png");
+        let mut img = image::RgbaImage::new(16, 16);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([(x * 15) as u8, (y * 15) as u8, 220, 255]);
+        }
+        img.save(&png_path).expect("save png");
+
+        // 2. Create a real 2-frame animated GIF.
+        let gif_path = tmp_dir.join("anim.gif");
+        {
+            let file = fs::File::create(&gif_path).expect("create gif");
+            let mut enc = image::codecs::gif::GifEncoder::new(file);
+            let f1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 60, 60, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(40, 1),
+            );
+            let f2 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(8, 8, image::Rgba([60, 180, 255, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(40, 1),
+            );
+            enc.encode_frames([f1, f2]).expect("encode gif");
+        }
+
+        // 3. Create a real SVG file.
+        let svg_path = tmp_dir.join("logo.svg");
+        fs::write(
+            &svg_path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#18181B"/><rect x="12" y="12" width="18" height="18" fill="#FFFFFF"/><rect x="34" y="34" width="18" height="18" fill="#FFFFFF"/></svg>"##,
+        )
+        .expect("write svg");
+
+        let mut app = App::new(
+            tmp_dir.clone(),
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.config.lint_on_save = false;
+        app.config.git_blame = false;
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).expect("backend");
+
+        // Open PNG -> media_preview active, background decode completes, renders without panic.
+        app.open_file(&png_path, None);
+        assert!(app.editor.active_doc().is_some_and(|d| d.media_preview));
+        assert!(app.editor.active_doc().is_some_and(|d| d.is_binary_media));
+        for _ in 0..40 {
+            if app.poll_background_dirty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        terminal.draw(|f| app.render(f)).expect("png render");
+
+        // Zoom in / reset / grid toggle via keyboard.
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('+'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(
+            app.media.get(&png_path).and_then(|e| e.zoom_percent),
+            Some(125)
+        );
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('0'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(app.media.get(&png_path).and_then(|e| e.zoom_percent), None);
+
+        // Open animated GIF -> plays & steps frames.
+        app.open_file(&gif_path, None);
+        for _ in 0..40 {
+            if app.poll_background_dirty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.media.get(&gif_path).map(|e| e.frame_count()), Some(2));
+        terminal.draw(|f| app.render(f)).expect("gif render");
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Right,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(app.media.get(&gif_path).map(|e| e.current_frame), Some(1));
+
+        // Open SVG -> starts in visual preview, `E` switches to XML code, `Alt+V` switches back!
+        app.open_file(&svg_path, None);
+        assert!(app.editor.active_doc().is_some_and(|d| d.media_preview));
+        assert!(app.editor.active_doc().is_some_and(|d| !d.is_binary_media));
+        for _ in 0..80 {
+            if app.poll_background_dirty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        terminal
+            .draw(|f| app.render(f))
+            .expect("svg preview render");
+
+        // Press E -> XML source editor.
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('e'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.editor.active_doc().is_some_and(|d| !d.media_preview));
+        terminal.draw(|f| app.render(f)).expect("svg xml render");
+
+        // Press Alt+V -> back to visual preview.
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::ALT,
+        )));
+        assert!(app.editor.active_doc().is_some_and(|d| d.media_preview));
+        terminal
+            .draw(|f| app.render(f))
+            .expect("svg back to preview render");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

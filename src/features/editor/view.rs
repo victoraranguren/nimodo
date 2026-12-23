@@ -14,6 +14,8 @@ use crate::features::editor::buffer::Position;
 use crate::features::editor::highlight::StyledSegment;
 use crate::features::editor::{EditorState, TabHit, WelcomeAction};
 use crate::features::git::{GitBlameInfo, GitLineDiff};
+use crate::features::media_viewer::MediaViewerState;
+use crate::features::media_viewer::view::render_media_viewer;
 use crate::shared::icon_theme::VsCodeIconTheme;
 use crate::shared::icons::{
     IconMode, IconTint, activity_palette_icon, activity_terminal_icon, default_file_icon,
@@ -27,6 +29,7 @@ pub fn render_editor(
     frame: &mut Frame,
     area: Rect,
     editor: &mut EditorState,
+    media: &mut MediaViewerState,
     workspace_root: &Path,
     file_diags: &[&Diagnostic],
     web3_lenses: &[InlineWeb3Lens],
@@ -40,6 +43,7 @@ pub fn render_editor(
     editor.geometry.tab_hits.clear();
     editor.geometry.welcome_actions.clear();
     editor.geometry.quit_button_rect = Rect::default();
+    media.geometry = Default::default();
 
     if editor.docs.is_empty() {
         editor.geometry.tab_bar_area = Rect::default();
@@ -84,6 +88,17 @@ pub fn render_editor(
     if let Some(sec_rect) = secondary_area {
         editor.geometry.secondary_area = sec_rect;
         render_secondary_split_pane(frame, sec_rect, editor, theme);
+    }
+
+    // Core Media Viewer tab: render images, SVG, animated GIFs, or video frames right in the pane.
+    if let Some(active_doc) = editor.active_doc()
+        && active_doc.media_preview
+        && let Some(path) = active_doc.path.as_deref()
+        && let Some(entry) = media.get(path)
+    {
+        let file_name = active_doc.title.clone();
+        media.geometry = render_media_viewer(frame, primary_area, entry, &file_name, theme);
+        return None;
     }
 
     let cursor_pos = render_code_canvas(
@@ -348,6 +363,23 @@ fn render_breadcrumbs(
                 Style::default().fg(theme.border).bg(theme.bg),
             ));
         }
+    }
+
+    if !doc.media_preview
+        && doc
+            .path
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    {
+        spans.push(Span::styled(
+            "   [Alt+V: SVG Visual Preview]",
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.bg)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
 
     let paragraph = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg));

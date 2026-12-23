@@ -48,6 +48,8 @@ pub struct Document {
     pub version: u64,
     pub git_diffs: HashMap<usize, GitLineDiff>,
     pub pending_lsp_changes: Vec<LspTextChange>,
+    pub media_preview: bool,
+    pub is_binary_media: bool,
 }
 
 impl Document {
@@ -69,6 +71,8 @@ impl Document {
             version: 0,
             git_diffs: HashMap::new(),
             pending_lsp_changes: Vec::new(),
+            media_preview: false,
+            is_binary_media: false,
         }
     }
 
@@ -96,6 +100,38 @@ impl Document {
             version: 0,
             git_diffs: HashMap::new(),
             pending_lsp_changes: Vec::new(),
+            media_preview: false,
+            is_binary_media: false,
+        }
+    }
+
+    /// Creates a lightweight read-only tab for binary media assets (PNG, JPEG, WebP, GIF, Video)
+    /// without reading raw binary bytes into a UTF-8 Rope buffer.
+    pub fn open_media_placeholder(id: usize, path: PathBuf) -> Self {
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Media")
+            .to_string();
+        Self {
+            id,
+            path: Some(path),
+            title,
+            rope: Rope::new(),
+            cursor: Position::default(),
+            anchor: None,
+            extra_cursors: Vec::new(),
+            preferred_col: None,
+            scroll_y: 0,
+            scroll_x: 0,
+            follow_cursor: true,
+            tab_size: 4,
+            history: EditHistory::new(),
+            version: 0,
+            git_diffs: HashMap::new(),
+            pending_lsp_changes: Vec::new(),
+            media_preview: true,
+            is_binary_media: true,
         }
     }
 
@@ -130,6 +166,8 @@ impl Document {
             version: 0,
             git_diffs: HashMap::new(),
             pending_lsp_changes: Vec::new(),
+            media_preview: false,
+            is_binary_media: false,
         })
     }
 
@@ -140,6 +178,9 @@ impl Document {
                 source: std::io::Error::other("untitled file has no path"),
             });
         };
+        if self.is_binary_media {
+            return Ok(path);
+        }
         self.save_as(path)
     }
 
@@ -1356,6 +1397,13 @@ impl Document {
             "scss" => "SCSS",
             "sh" | "bash" | "zsh" => "Shell",
             "sql" => "SQL",
+            "png" => "PNG Image",
+            "jpg" | "jpeg" => "JPEG Image",
+            "webp" => "WebP Image",
+            "bmp" | "ico" => "Bitmap Image",
+            "svg" => "SVG Vector",
+            "gif" => "Animated GIF",
+            "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "ogv" => "Video",
             "prisma" => "Prisma",
             "lua" => "Lua",
             "c" | "h" => "C",

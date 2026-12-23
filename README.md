@@ -40,6 +40,8 @@ Many engineers love the speed and look of terminal editors like Neovim (Telescop
   - Inline commit blame on the active line, Source Control panel (`Ctrl+Shift+G`), Unified Diff viewer (`Alt+D`), and live per-line git gutter markers.
 - **VS Code Multi-Session PTY Terminal (`Ctrl+\`` / `Ctrl+J`)**:
   - Multiple independent `portable-pty` + `vt100` shells with clickable `[ + New ]` (`Alt+N`), inline `[ ✎ Alias ]` renaming (`F2`), right-side session switcher (`Alt+↑/↓`), 500-line interactive scrollback (`Shift+PgUp/PgDn/End` or mouse wheel), and smart mouse text selection (drag, double-click to select complete wrapped hashes, triple-click line, `Ctrl+C` / right-click / `[ ⎘ Copy ]` to copy, `Ctrl+V` / right-click to paste).
+- **Built-in Media Viewer (`nimodo.media-viewer` Core Extension)**:
+  - Open **Images** (`PNG`, `JPG`, `WebP`, `BMP`, `ICO`), **SVGs** (vector raster preview via `rsvg-convert`/`magick` + instant `E`/`Alt+V` toggle to edit XML source with auto-reload on save), **Animated GIFs**, and **Videos** (`MP4`, `WebM`, `MKV`, `MOV`, `AVI` via `ffmpeg`/`ffprobe`) directly inside an editor tab using a TrueColor half-block (`▀`) canvas with zoom (`+`/`-`/`0`), pan, alpha checkerboard (`G`), and interactive playback timeline (`Space`, `←`/`→`).
 - **Async Cancelable Grep & Fuzzy Finder**:
   - `Ctrl+P` fuzzy finder with live syntax preview and `Ctrl+Shift+F` background cancelable workspace search with `Alt+R` regex toggle.
 
@@ -150,6 +152,8 @@ nimodo audit . --ci
 | `Alt+N` / `F2` / `Alt+↑↓` | New Terminal / Rename Alias Inline / Switch Session (in Terminal) |
 | `Drag` / `Double-Click` / `Ctrl+C` | Select text or wrapped hashes in Terminal & copy (`Right-click` copies/pastes) |
 | `Shift+PgUp` / `PgDn` / `End` | Browse 500-Line Terminal Scrollback / Snap to Live |
+| `Space` / `←` `→` / `+/-` / `0` / `G` | Media Viewer: Play/Pause GIF & Video, Step Frame, Zoom/Fit, Alpha Grid |
+| `E` / `Alt+V` (on `.svg`) | Toggle SVG Visual Preview ↔ XML Source Editor (auto-reloads on save) |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save All |
 | `Ctrl+N` / `Ctrl+W` | New File / Close Tab |
 | `Alt+Left` / `Alt+Right` | Previous / Next Tab |

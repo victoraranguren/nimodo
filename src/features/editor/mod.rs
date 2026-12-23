@@ -12,6 +12,7 @@ use crate::core::error::NimodoError;
 use crate::features::editor::buffer::Document;
 use crate::features::editor::highlight::SyntaxHighlighter;
 use crate::features::editor::search::FindReplaceState;
+use crate::features::media_viewer::{MediaKind, detect_media_kind};
 
 /// Hit-test geometry recorded during render so mouse clicks map accurately.
 #[derive(Debug, Default, Clone)]
@@ -145,7 +146,17 @@ impl EditorState {
         let id = self.next_id;
         self.next_id += 1;
         let doc = if canonical.exists() {
-            Document::open(id, canonical)?
+            match detect_media_kind(&canonical) {
+                Some(MediaKind::Image | MediaKind::Gif | MediaKind::Video) => {
+                    Document::open_media_placeholder(id, canonical)
+                }
+                Some(MediaKind::Svg) => {
+                    let mut d = Document::open(id, canonical)?;
+                    d.media_preview = true;
+                    d
+                }
+                None => Document::open(id, canonical)?,
+            }
         } else {
             Document::new_with_path(id, canonical)
         };
