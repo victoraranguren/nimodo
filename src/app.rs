@@ -98,6 +98,7 @@ pub struct App {
     resizing_sidebar: bool,
     last_click: Option<(Instant, u16, u16, u8)>,
     dragging_editor: bool,
+    dragging_terminal: bool,
     last_ext_searched_query: String,
 }
 
@@ -182,6 +183,7 @@ impl App {
             resizing_sidebar: false,
             last_click: None,
             dragging_editor: false,
+            dragging_terminal: false,
             last_ext_searched_query: String::new(),
         };
 
@@ -600,7 +602,7 @@ impl App {
             if let Some(buf) = &mut self.terminal.rename_input {
                 buf.push_str(single);
             } else {
-                self.terminal.write_str(text);
+                self.terminal.paste_text(text);
             }
             return;
         }
@@ -707,7 +709,31 @@ impl App {
 
             let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             if key.code == KeyCode::Esc {
-                self.focus = Focus::Editor;
+                if self.terminal.has_selection() {
+                    self.terminal.clear_selection();
+                } else {
+                    self.focus = Focus::Editor;
+                }
+                return;
+            }
+            if ctrl && shift && matches!(key.code, KeyCode::Char('c' | 'C')) {
+                self.copy_terminal_selection();
+                return;
+            }
+            if ctrl
+                && !shift
+                && !alt
+                && matches!(key.code, KeyCode::Char('c' | 'C'))
+                && self.terminal.has_selection()
+            {
+                self.copy_terminal_selection();
+                return;
+            }
+            if ctrl && !alt && matches!(key.code, KeyCode::Char('v' | 'V')) {
+                let text = self.clipboard.get_text();
+                if !text.is_empty() {
+                    self.terminal.paste_text(&text);
+                }
                 return;
             }
             if key.code == KeyCode::F(1) {
@@ -1404,6 +1430,10 @@ impl App {
                     match self.bottom_panel {
                         BottomPanelMode::Terminal => {
                             self.focus = Focus::Terminal;
+                            if contains_point(self.terminal.geometry.copy_btn_rect, col, row) {
+                                self.copy_terminal_selection();
+                                return;
+                            }
                             if contains_point(self.terminal.geometry.new_btn_rect, col, row) {
                                 self.dispatch(Action::NewTerminal);
                                 return;
@@ -1436,6 +1466,27 @@ impl App {
                                     self.terminal.select_session(idx);
                                     return;
                                 }
+                            }
+                            let pty = self.terminal.geometry.pty_area;
+                            if contains_point(pty, col, row) {
+                                let rel_row = row - pty.y;
+                                let rel_col = col - pty.x;
+                                let click_count = self.record_click(col, row);
+                                match click_count {
+                                    2 => {
+                                        self.terminal.select_word_at(rel_row, rel_col);
+                                        self.dragging_terminal = false;
+                                    }
+                                    3 => {
+                                        self.terminal.select_line_at(rel_row);
+                                        self.dragging_terminal = false;
+                                    }
+                                    _ => {
+                                        self.terminal.begin_mouse_selection(rel_row, rel_col);
+                                        self.dragging_terminal = true;
+                                    }
+                                }
+                                return;
                             }
                         }
                         BottomPanelMode::Problems => {
@@ -1551,6 +1602,21 @@ impl App {
                     }
                 }
             }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if self.bottom_panel == BottomPanelMode::Terminal
+                    && contains_point(self.terminal.geometry.pty_area, col, row)
+                {
+                    self.focus = Focus::Terminal;
+                    if self.terminal.has_selection() {
+                        self.copy_terminal_selection();
+                    } else {
+                        let text = self.clipboard.get_text();
+                        if !text.is_empty() {
+                            self.terminal.paste_text(&text);
+                        }
+                    }
+                }
+            }
             MouseEventKind::Down(MouseButton::Middle) => {
                 if contains_point(self.editor.geometry.tab_bar_area, col, row) {
                     for hit in self.editor.geometry.tab_hits.clone() {
@@ -1567,6 +1633,16 @@ impl App {
                     self.explorer.set_width(new_w);
                     return;
                 }
+                if self.dragging_terminal {
+                    let pty = self.terminal.geometry.pty_area;
+                    if pty.width > 0 && pty.height > 0 {
+                        let clamped_col = col.clamp(pty.x, pty.x + pty.width - 1);
+                        let clamped_row = row.clamp(pty.y, pty.y + pty.height - 1);
+                        self.terminal
+                            .update_mouse_selection(clamped_row - pty.y, clamped_col - pty.x);
+                    }
+                    return;
+                }
                 if self.dragging_editor && contains_point(self.editor.geometry.text_area, col, row)
                 {
                     let (target_line, target_col) = self.screen_to_doc_pos(col, row);
@@ -1580,6 +1656,10 @@ impl App {
                     self.resizing_sidebar = false;
                     self.config.explorer_width = self.explorer.width;
                     self.config.save();
+                }
+                if self.dragging_terminal {
+                    self.dragging_terminal = false;
+                    self.terminal.end_mouse_selection();
                 }
                 self.dragging_editor = false;
             }
@@ -1623,6 +1703,20 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn copy_terminal_selection(&mut self) -> bool {
+        if let Some(text) = self.terminal.selected_text() {
+            let count = text.chars().count();
+            self.clipboard.set_text(&text);
+            self.terminal.clear_selection();
+            self.status.notify(
+                format!("Copied {count} chars from terminal ✓"),
+                ToastKind::Success,
+            );
+            return true;
+        }
+        false
     }
 
     fn record_click(&mut self, col: u16, row: u16) -> u8 {

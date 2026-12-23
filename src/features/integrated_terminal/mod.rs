@@ -162,10 +162,43 @@ impl TerminalSession {
     }
 }
 
-/// Hit-test geometry for VS Code multi-terminal controls (`[+ New]`, `[Alias]`, `[×]`, and sessions sidebar).
+/// Cell coordinate inside the visible PTY grid (`0`-indexed row and col).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TerminalPos {
+    pub row: u16,
+    pub col: u16,
+}
+
+/// Inclusive cell selection range inside the active terminal viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub anchor: TerminalPos,
+    pub head: TerminalPos,
+}
+
+impl TerminalSelection {
+    pub fn ordered(&self) -> (TerminalPos, TerminalPos) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub fn contains(&self, row: u16, col: u16) -> bool {
+        let (start, end) = self.ordered();
+        let pos = TerminalPos { row, col };
+        pos >= start && pos <= end
+    }
+}
+
+/// Hit-test geometry for VS Code multi-terminal controls (`[+ New]`, `[Alias]`, `[×]`, `[Copy]`,
+/// PTY text area, and sessions sidebar).
 #[derive(Debug, Default, Clone)]
 pub struct TerminalGeometry {
     pub panel_area: Rect,
+    pub pty_area: Rect,
+    pub copy_btn_rect: Rect,
     pub new_btn_rect: Rect,
     pub rename_btn_rect: Rect,
     pub kill_btn_rect: Rect,
@@ -175,7 +208,7 @@ pub struct TerminalGeometry {
 }
 
 /// VS Code-style multi-terminal manager with `+ New`, custom session aliases, per-session scrollback,
-/// and clickable right-hand session switcher.
+/// mouse text selection & copy/paste, and clickable right-hand session switcher.
 pub struct IntegratedTerminal {
     pub visible: bool,
     pub height: u16,
@@ -184,6 +217,8 @@ pub struct IntegratedTerminal {
     pub active: usize,
     pub rename_input: Option<String>,
     pub spawn_error: Option<String>,
+    pub selection: Option<TerminalSelection>,
+    selection_anchor: Option<TerminalPos>,
     pub geometry: TerminalGeometry,
     dirty: Arc<AtomicBool>,
 }
@@ -204,6 +239,8 @@ impl IntegratedTerminal {
             active: 0,
             rename_input: None,
             spawn_error: None,
+            selection: None,
+            selection_anchor: None,
             geometry: TerminalGeometry::default(),
             dirty: Arc::new(AtomicBool::new(false)),
         }
@@ -245,6 +282,7 @@ impl IntegratedTerminal {
         self.active = self.sessions.len() - 1;
         self.spawn_error = None;
         self.rename_input = None;
+        self.clear_selection();
         Ok(self.active)
     }
 
@@ -255,6 +293,7 @@ impl IntegratedTerminal {
         }
         self.sessions.remove(idx);
         self.rename_input = None;
+        self.clear_selection();
         if self.sessions.is_empty() {
             self.active = 0;
             false
@@ -270,6 +309,7 @@ impl IntegratedTerminal {
         if idx < self.sessions.len() {
             self.active = idx;
             self.rename_input = None;
+            self.clear_selection();
         }
     }
 
@@ -277,6 +317,7 @@ impl IntegratedTerminal {
         if !self.sessions.is_empty() {
             self.active = (self.active + 1) % self.sessions.len();
             self.rename_input = None;
+            self.clear_selection();
         }
     }
 
@@ -288,6 +329,7 @@ impl IntegratedTerminal {
                 self.active - 1
             };
             self.rename_input = None;
+            self.clear_selection();
         }
     }
 
@@ -315,21 +357,216 @@ impl IntegratedTerminal {
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
+        self.clear_selection();
         if let Some(s) = self.active_session_mut() {
             s.scroll_up(lines);
         }
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
+        self.clear_selection();
         if let Some(s) = self.active_session_mut() {
             s.scroll_down(lines);
         }
     }
 
     pub fn scroll_to_bottom(&mut self) {
+        self.clear_selection();
         if let Some(s) = self.active_session_mut() {
             s.scroll_to_bottom();
         }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selection_anchor = None;
+    }
+
+    pub fn begin_mouse_selection(&mut self, row: u16, col: u16) {
+        self.selection = None;
+        self.selection_anchor = Some(TerminalPos { row, col });
+    }
+
+    pub fn update_mouse_selection(&mut self, row: u16, col: u16) {
+        if let Some(anchor) = self.selection_anchor {
+            self.selection = Some(TerminalSelection {
+                anchor,
+                head: TerminalPos { row, col },
+            });
+        }
+    }
+
+    pub fn end_mouse_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    /// Selects a complete word or hash (e.g., `0x...`, Solana base58 signature, commit hash)
+    /// under `(row, col)`, following soft-wrapped lines automatically.
+    pub fn select_word_at(&mut self, row: u16, col: u16) {
+        let Some(parser_arc) = self.active_session().and_then(|s| s.parser().cloned()) else {
+            return;
+        };
+        let Ok(parser) = parser_arc.lock() else {
+            return;
+        };
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        if rows == 0 || cols == 0 || row >= rows || col >= cols {
+            return;
+        }
+
+        let cell_char = |r: u16, c: u16| -> Option<char> {
+            let cell = screen.cell(r, c)?;
+            if !cell.has_contents() {
+                return Some(' ');
+            }
+            cell.contents().chars().next()
+        };
+
+        let Some(pivot) = cell_char(row, col) else {
+            return;
+        };
+        if pivot.is_whitespace() {
+            self.selection = None;
+            return;
+        }
+
+        let token_word = is_terminal_word_char(pivot);
+        let matches_class = |ch: char| -> bool {
+            if token_word {
+                is_terminal_word_char(ch)
+            } else {
+                !ch.is_whitespace()
+            }
+        };
+
+        let mut start_row = row;
+        let mut start_col = col;
+        loop {
+            if start_col > 0 {
+                if cell_char(start_row, start_col - 1).is_some_and(matches_class) {
+                    start_col -= 1;
+                    continue;
+                }
+                break;
+            }
+            if start_row > 0
+                && screen.row_wrapped(start_row - 1)
+                && cell_char(start_row - 1, cols - 1).is_some_and(matches_class)
+            {
+                start_row -= 1;
+                start_col = cols - 1;
+                continue;
+            }
+            break;
+        }
+
+        let mut end_row = row;
+        let mut end_col = col;
+        loop {
+            if end_col + 1 < cols {
+                if cell_char(end_row, end_col + 1).is_some_and(matches_class) {
+                    end_col += 1;
+                    continue;
+                }
+                break;
+            }
+            if end_row + 1 < rows
+                && screen.row_wrapped(end_row)
+                && cell_char(end_row + 1, 0).is_some_and(matches_class)
+            {
+                end_row += 1;
+                end_col = 0;
+                continue;
+            }
+            break;
+        }
+
+        self.selection_anchor = None;
+        self.selection = Some(TerminalSelection {
+            anchor: TerminalPos {
+                row: start_row,
+                col: start_col,
+            },
+            head: TerminalPos {
+                row: end_row,
+                col: end_col,
+            },
+        });
+    }
+
+    /// Selects the entire logical line at `row` (including wrapped continuation rows).
+    pub fn select_line_at(&mut self, row: u16) {
+        let Some(parser_arc) = self.active_session().and_then(|s| s.parser().cloned()) else {
+            return;
+        };
+        let Ok(parser) = parser_arc.lock() else {
+            return;
+        };
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        if rows == 0 || cols == 0 || row >= rows {
+            return;
+        }
+
+        let mut start_row = row;
+        while start_row > 0 && screen.row_wrapped(start_row - 1) {
+            start_row -= 1;
+        }
+        let mut end_row = row;
+        while end_row + 1 < rows && screen.row_wrapped(end_row) {
+            end_row += 1;
+        }
+
+        // Trim trailing empty cells on the final row so triple-click copies clean text.
+        let mut end_col = cols.saturating_sub(1);
+        while end_col > 0 {
+            let empty = screen
+                .cell(end_row, end_col)
+                .is_none_or(|c| !c.has_contents() || c.contents().trim().is_empty());
+            if empty {
+                end_col -= 1;
+            } else {
+                break;
+            }
+        }
+
+        self.selection_anchor = None;
+        self.selection = Some(TerminalSelection {
+            anchor: TerminalPos {
+                row: start_row,
+                col: 0,
+            },
+            head: TerminalPos {
+                row: end_row,
+                col: end_col,
+            },
+        });
+    }
+
+    /// Extracts the selected text from the active PTY screen (joining soft-wrapped rows cleanly).
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let parser_arc = self.active_session()?.parser()?;
+        let parser = parser_arc.lock().ok()?;
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+
+        let (start, end) = sel.ordered();
+        let s_row = start.row.min(rows - 1);
+        let e_row = end.row.min(rows - 1);
+        let s_col = start.col.min(cols - 1);
+        let e_col_excl = end.col.saturating_add(1).min(cols);
+
+        let text = screen.contents_between(s_row, s_col, e_row, e_col_excl);
+        if text.is_empty() { None } else { Some(text) }
     }
 
     pub fn send_key(&mut self, event: KeyEvent) {
@@ -340,18 +577,39 @@ impl IntegratedTerminal {
         if bytes.is_empty() {
             return;
         }
+        self.clear_selection();
         if let Some(s) = self.active_session_mut() {
             s.scroll_to_bottom();
             s.write_raw(&bytes);
         }
     }
 
-    pub fn write_str(&mut self, text: &str) {
+    /// Pastes text into the active PTY, honoring bracketed paste mode when active.
+    pub fn paste_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.clear_selection();
+        let bracketed = self
+            .active_session()
+            .and_then(|s| s.parser())
+            .and_then(|p| p.lock().ok().map(|g| g.screen().bracketed_paste()))
+            .unwrap_or(false);
         if let Some(s) = self.active_session_mut() {
             s.scroll_to_bottom();
-            s.write_raw(text.as_bytes());
+            if bracketed {
+                s.write_raw(b"\x1b[200~");
+                s.write_raw(text.as_bytes());
+                s.write_raw(b"\x1b[201~");
+            } else {
+                s.write_raw(text.as_bytes());
+            }
         }
     }
+}
+
+fn is_terminal_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-')
 }
 
 fn encode_key_event(event: KeyEvent) -> Vec<u8> {
@@ -465,5 +723,41 @@ mod tests {
         // Closing last session returns false.
         assert!(!term.close_session(0));
         assert!(term.sessions.is_empty());
+    }
+
+    #[test]
+    fn mouse_drag_and_double_click_extract_wrapped_hashes_cleanly() {
+        let mut term = IntegratedTerminal::new();
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(8, 30, 500)));
+        let hash = "0x9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        {
+            let mut guard = parser.lock().expect("lock");
+            guard.process(format!("tx: {hash}\r\ndone\r\n").as_bytes());
+        }
+        term.sessions.push(TerminalSession {
+            alias: "anvil".to_string(),
+            scrollback_offset: 0,
+            parser: Some(parser),
+            writer: None,
+            master: None,
+            last_size: (8, 30),
+        });
+
+        // Double-click anywhere inside the wrapped hash (row 0 col 6 -> "0x9f86...")
+        term.select_word_at(0, 6);
+        assert_eq!(term.selected_text().as_deref(), Some(hash));
+
+        // Triple-click selects the entire logical line (`tx: 0x...`) without trailing spaces
+        term.select_line_at(0);
+        assert_eq!(
+            term.selected_text().as_deref(),
+            Some(format!("tx: {hash}").as_str())
+        );
+
+        // Reverse drag selection (dragging right-to-left on row 0 cols 8..=4 -> "0x9f8")
+        term.begin_mouse_selection(0, 8);
+        term.update_mouse_selection(0, 4);
+        term.end_mouse_selection();
+        assert_eq!(term.selected_text().as_deref(), Some("0x9f8"));
     }
 }

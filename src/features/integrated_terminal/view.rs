@@ -18,6 +18,8 @@ pub fn render_terminal(
 ) -> Option<(u16, u16)> {
     term.area = area;
     term.geometry.panel_area = area;
+    term.geometry.pty_area = Rect::default();
+    term.geometry.copy_btn_rect = Rect::default();
     term.geometry.session_hits.clear();
     term.geometry.new_btn_rect = Rect::default();
     term.geometry.rename_btn_rect = Rect::default();
@@ -136,22 +138,34 @@ fn render_terminal_header(
         .map_or("shell", |s| s.alias.as_str())
         .to_string();
     let scroll_off = term.active_session().map_or(0, |s| s.scrollback_offset);
+    let has_sel = term.has_selection();
 
-    let left_title = if scroll_off > 0 {
+    let left_title = if has_sel {
+        format!(
+            " TERMINAL ({count}) · {active_alias}  [SELECTED · Ctrl+C / Right-click: copy · Esc: clear] "
+        )
+    } else if scroll_off > 0 {
         format!(
             " TERMINAL ({count}) · {active_alias}  [SCROLLBACK: -{scroll_off} · Shift+End: live] "
         )
     } else {
         format!(
-            " TERMINAL ({count}) · {active_alias}  •  Alt+↑↓: switch  •  F2: alias  •  Esc: editor "
+            " TERMINAL ({count}) · {active_alias}  •  Drag/DblClick: select  •  F2: alias  •  Esc: editor "
         )
     };
 
+    let copy_btn = " ⎘ Copy ";
     let new_btn = " + New ";
     let alias_btn = " ✎ Alias ";
     let kill_btn = " × Kill ";
-    let btns_w =
-        (new_btn.chars().count() + alias_btn.chars().count() + kill_btn.chars().count() + 2) as u16;
+    let copy_w = if has_sel {
+        copy_btn.chars().count() as u16 + 1
+    } else {
+        0
+    };
+    let btns_w = copy_w
+        + (new_btn.chars().count() + alias_btn.chars().count() + kill_btn.chars().count() + 2)
+            as u16;
 
     let left_avail = area.width.saturating_sub(btns_w) as usize;
     let clipped_left: String = left_title.chars().take(left_avail).collect();
@@ -160,7 +174,7 @@ fn render_terminal_header(
         Paragraph::new(Span::styled(
             clipped_left,
             Style::default()
-                .fg(if scroll_off > 0 {
+                .fg(if has_sel || scroll_off > 0 {
                     theme.git_modified
                 } else if focused {
                     theme.accent
@@ -176,6 +190,23 @@ fn render_terminal_header(
 
     if area.width > btns_w + 4 {
         let mut x = area.x + area.width - btns_w;
+
+        if has_sel {
+            let cw = copy_btn.chars().count() as u16;
+            let copy_rect = Rect::new(x, area.y, cw, 1);
+            term.geometry.copy_btn_rect = copy_rect;
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    copy_btn,
+                    Style::default()
+                        .fg(theme.fg_status_accent)
+                        .bg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                copy_rect,
+            );
+            x += cw + 1;
+        }
 
         let nw = new_btn.chars().count() as u16;
         let new_rect = Rect::new(x, area.y, nw, 1);
@@ -308,6 +339,8 @@ fn render_active_pty(
     if area.width == 0 || area.height == 0 {
         return None;
     }
+    term.geometry.pty_area = area;
+    let selection = term.selection;
     let session = term.active_session_mut()?;
     session.resize_if_needed(area.height, area.width);
     let scroll_off = session.scrollback_offset;
@@ -327,9 +360,14 @@ fn render_active_pty(
             let Some(cell) = screen.cell(row, col) else {
                 continue;
             };
-            let fg = map_vt_color(cell.fgcolor(), theme.fg);
-            let bg = map_vt_color(cell.bgcolor(), theme.bg_sidebar);
-            let (fg, bg) = if cell.inverse() { (bg, fg) } else { (fg, bg) };
+            let selected = selection.is_some_and(|sel| sel.contains(row, col));
+            let (fg, bg) = if selected {
+                (theme.fg, theme.bg_selection)
+            } else {
+                let fg = map_vt_color(cell.fgcolor(), theme.fg);
+                let bg = map_vt_color(cell.bgcolor(), theme.bg_sidebar);
+                if cell.inverse() { (bg, fg) } else { (fg, bg) }
+            };
             let mut mods = Modifier::empty();
             if cell.bold() {
                 mods |= Modifier::BOLD;
