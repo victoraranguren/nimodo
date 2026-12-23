@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo-wordmark.svg" alt="nimodo logo" width="440" />
+  <img src="assets/banners/nimodo-16x9-en.png" alt="nimodo — VS Code inside your terminal. Zero Vim modes." width="100%" />
 </p>
 
 <p align="center">
@@ -9,6 +9,7 @@
 
 <p align="center">
   <a href="#installation">Install</a> ·
+  <a href="https://github.com/victoraranguren/nimodo/releases">Releases</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#two-modes-standard-and-blockchain">Blockchain Mode</a> ·
   <a href="#keybindings">Keybindings</a> ·
