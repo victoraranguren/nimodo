@@ -14,6 +14,7 @@ use crate::features::editor::buffer::Position;
 use crate::features::editor::highlight::StyledSegment;
 use crate::features::editor::{EditorState, TabHit, WelcomeAction};
 use crate::features::git::{GitBlameInfo, GitLineDiff};
+use crate::shared::icon_theme::VsCodeIconTheme;
 use crate::shared::icons::{
     IconMode, IconTint, activity_palette_icon, activity_terminal_icon, default_file_icon,
     file_icon, search_icon,
@@ -34,6 +35,7 @@ pub fn render_editor(
     theme: &Theme,
     focused: bool,
     icon_mode: IconMode,
+    icon_theme: Option<&VsCodeIconTheme>,
 ) -> Option<(u16, u16)> {
     editor.geometry.tab_hits.clear();
     editor.geometry.welcome_actions.clear();
@@ -56,7 +58,7 @@ pub fn render_editor(
         .split(area);
 
     editor.geometry.tab_bar_area = chunks[0];
-    render_tab_bar(frame, chunks[0], editor, theme, icon_mode);
+    render_tab_bar(frame, chunks[0], editor, theme, icon_mode, icon_theme);
     render_breadcrumbs(frame, chunks[1], editor, workspace_root, theme, icon_mode);
 
     let canvas_area = chunks[2];
@@ -195,6 +197,7 @@ fn render_tab_bar(
     editor: &mut EditorState,
     theme: &Theme,
     icon_mode: IconMode,
+    icon_theme: Option<&VsCodeIconTheme>,
 ) {
     let mut spans: Vec<Span> = Vec::new();
     let mut cursor_x = area.x;
@@ -212,11 +215,18 @@ fn render_tab_bar(
             theme.bg_tab_bar
         };
         let fg = if is_active { theme.fg } else { theme.fg_dim };
-        let (icon, tint) = doc
+        let (icon, icon_color) = doc
             .path
             .as_deref()
-            .map_or((default_file_icon(icon_mode), IconTint::Default), |p| {
-                file_icon(p, icon_mode)
+            .and_then(|p| icon_theme.and_then(|it| it.resolve_file(p, icon_mode)))
+            .unwrap_or_else(|| {
+                let (ic, tint) = doc
+                    .path
+                    .as_deref()
+                    .map_or((default_file_icon(icon_mode), IconTint::Default), |p| {
+                        file_icon(p, icon_mode)
+                    });
+                (ic.to_string(), tint.color())
             });
 
         let dirty_mark = if doc.is_dirty() { "● " } else { "" };
@@ -250,7 +260,7 @@ fn render_tab_bar(
         ));
         spans.push(Span::styled(
             format!("{icon} "),
-            Style::default().fg(tint.color()).bg(bg),
+            Style::default().fg(icon_color).bg(bg),
         ));
         spans.push(Span::styled(
             doc.title.clone(),

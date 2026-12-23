@@ -51,6 +51,7 @@ pub struct ExplorerGeometry {
     pub activity_bar_area: Rect,
     pub activity_hits: Vec<(Rect, ActivityIcon)>,
     pub sidebar_area: Rect,
+    pub resize_border_rect: Rect,
     pub list_area: Rect,
 }
 
@@ -85,6 +86,20 @@ impl ExplorerState {
         };
         state.refresh();
         state
+    }
+
+    pub fn set_width(&mut self, width: u16) {
+        self.width = width.clamp(16, 64);
+    }
+
+    pub fn widen(&mut self) -> u16 {
+        self.set_width(self.width.saturating_add(3));
+        self.width
+    }
+
+    pub fn narrow(&mut self) -> u16 {
+        self.set_width(self.width.saturating_sub(3));
+        self.width
     }
 
     pub fn refresh(&mut self) {

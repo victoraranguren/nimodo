@@ -12,6 +12,14 @@ pub struct UserConfig {
     pub theme: String,
     pub custom_theme_path: Option<PathBuf>,
     pub icon_mode: String,
+    #[serde(default)]
+    pub icon_theme_name: Option<String>,
+    #[serde(default)]
+    pub icon_theme_path: Option<PathBuf>,
+    #[serde(default = "default_explorer_width")]
+    pub explorer_width: u16,
+    #[serde(default)]
+    pub zoom_level: i8,
     #[serde(default = "default_true")]
     pub error_lens: bool,
     #[serde(default = "default_true")]
@@ -28,12 +36,20 @@ fn default_true() -> bool {
     true
 }
 
+fn default_explorer_width() -> u16 {
+    30
+}
+
 impl Default for UserConfig {
     fn default() -> Self {
         Self {
             theme: "one-dark".to_string(),
             custom_theme_path: None,
             icon_mode: "nerd".to_string(),
+            icon_theme_name: None,
+            icon_theme_path: None,
+            explorer_width: default_explorer_width(),
+            zoom_level: 0,
             error_lens: true,
             git_blame: true,
             lint_on_save: true,

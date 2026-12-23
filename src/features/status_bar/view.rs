@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::core::theme::Theme;
+use crate::core::zoom::zoom_percent;
 use crate::features::blockchain::WorkbenchMode;
 use crate::features::editor::buffer::Document;
 use crate::features::git::GitState;
@@ -17,10 +18,11 @@ pub struct StatusBarGeometry {
     pub mode_rect: Rect,
     pub git_rect: Rect,
     pub problems_rect: Rect,
+    pub zoom_rect: Rect,
     pub theme_rect: Rect,
 }
 
-/// Renders a sleek hybrid Lualine + VS Code bottom status bar with clickable mode & diagnostics pills.
+/// Renders a sleek hybrid Lualine + VS Code bottom status bar with clickable mode, git, diagnostics, zoom, & theme pills.
 #[allow(clippy::too_many_arguments)]
 pub fn render_status_bar(
     frame: &mut Frame,
@@ -31,6 +33,7 @@ pub fn render_status_bar(
     diag_counts: (usize, usize),
     linting: bool,
     lsp_server: Option<&str>,
+    zoom_level: i8,
     mode: WorkbenchMode,
     focus_label: &str,
     theme: &Theme,
@@ -186,11 +189,33 @@ pub fn render_status_bar(
         ));
     }
 
+    let mut zoom_pill_w = 0u16;
+    if zoom_level != 0 {
+        let zoom_txt = format!(" {}% ", zoom_percent(zoom_level));
+        zoom_pill_w = zoom_txt.chars().count() as u16;
+        right_len += zoom_pill_w as usize;
+        right_spans.push(Span::styled(
+            zoom_txt,
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.bg_status_secondary)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     let theme_pill = format!(" {} ▾ ", theme.display_name);
     let theme_w = theme_pill.chars().count() as u16;
     right_len += theme_w as usize;
     if area.width >= theme_w {
         geom.theme_rect = Rect::new(area.x + area.width - theme_w, area.y, theme_w, 1);
+    }
+    if zoom_pill_w > 0 && area.width >= theme_w + zoom_pill_w {
+        geom.zoom_rect = Rect::new(
+            area.x + area.width - theme_w - zoom_pill_w,
+            area.y,
+            zoom_pill_w,
+            1,
+        );
     }
     right_spans.push(Span::styled(
         theme_pill,

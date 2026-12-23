@@ -18,6 +18,7 @@ pub fn render_overlay(
     match state.open? {
         OverlayKind::CommandPalette => render_palette(frame, area, state, theme),
         OverlayKind::ThemePicker => render_theme_picker(frame, area, state, theme),
+        OverlayKind::IconThemePicker => render_icon_theme_picker(frame, area, state, theme),
         OverlayKind::GoToLine => render_goto_line(frame, area, state, theme),
         OverlayKind::ShortcutsHelp => {
             render_shortcuts_help(frame, area, state, theme);
@@ -28,6 +29,133 @@ pub fn render_overlay(
             None
         }
     }
+}
+
+fn render_icon_theme_picker(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut CommandPaletteState,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    let list_rows = state.filtered_icon_themes.len().clamp(5, 14) as u16;
+    let modal = top_centered_rect(66, list_rows + 5, area);
+    state.modal_area = modal;
+    frame.render_widget(Clear, modal);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Select File Icon Theme (VS Code / Open VSX · Live Preview) ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border_focused))
+        .style(Style::default().bg(theme.bg_modal));
+
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(1)])
+        .split(inner);
+
+    let input_block = Block::default()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg_modal));
+    let input_inner = input_block.inner(chunks[0]);
+    frame.render_widget(input_block, chunks[0]);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " Icons: ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(state.query.clone(), Style::default().fg(theme.fg)),
+        ])),
+        input_inner,
+    );
+
+    let list_area = chunks[1];
+    state.list_area = list_area;
+    let visible = list_area.height as usize;
+    if visible > 0 {
+        if state.selected < state.scroll {
+            state.scroll = state.selected;
+        } else if state.selected >= state.scroll + visible {
+            state.scroll = state.selected + 1 - visible;
+        }
+    }
+
+    let max_w = list_area.width as usize;
+    let mut lines = Vec::with_capacity(visible);
+    for row in 0..visible {
+        let idx = state.scroll + row;
+        let Some(item) = state.filtered_icon_themes.get(idx) else {
+            break;
+        };
+        let is_sel = idx == state.selected;
+        let is_active = item
+            .choice
+            .display_name()
+            .eq_ignore_ascii_case(&state.active_icon_theme_name);
+        let bg = if is_sel {
+            theme.bg_modal_selected
+        } else {
+            theme.bg_modal
+        };
+
+        let name = item.choice.display_name();
+        let badge = item.choice.source_badge();
+        let used = 4 + name.chars().count() + badge.chars().count() + 2;
+        let pad = max_w.saturating_sub(used);
+
+        lines.push(Line::from(vec![
+            Span::styled(
+                if is_sel { "▎ " } else { "  " },
+                Style::default().fg(theme.accent).bg(bg),
+            ),
+            Span::styled(
+                if is_active { "✓ " } else { "  " },
+                Style::default()
+                    .fg(theme.git_added)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                name.to_string(),
+                Style::default()
+                    .fg(theme.fg)
+                    .bg(bg)
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+            Span::styled(
+                format!(" {badge} "),
+                Style::default().fg(theme.fg_dim).bg(bg),
+            ),
+        ]));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.bg_modal)),
+        list_area,
+    );
+
+    let cx = input_inner.x + 8 + state.query.chars().count() as u16;
+    Some((
+        cx.min(input_inner.x + input_inner.width.saturating_sub(1)),
+        input_inner.y,
+    ))
 }
 
 fn render_theme_picker(

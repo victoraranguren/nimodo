@@ -6,8 +6,40 @@ use ratatui::layout::Rect;
 
 use crate::core::actions::Action;
 use crate::core::theme::ThemeId;
-use crate::features::extensions::InstalledThemeEntry;
+use crate::features::extensions::{InstalledIconThemeEntry, InstalledThemeEntry};
 use crate::shared::fuzzy::{FuzzyMatch, fuzzy_match};
+
+#[derive(Debug, Clone)]
+pub enum IconThemeChoice {
+    Builtin,
+    VsCode {
+        label: String,
+        extension_id: String,
+        path: PathBuf,
+    },
+}
+
+impl IconThemeChoice {
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Builtin => "Built-in vcode Icons",
+            Self::VsCode { label, .. } => label.as_str(),
+        }
+    }
+
+    pub fn source_badge(&self) -> String {
+        match self {
+            Self::Builtin => "Built-in".to_string(),
+            Self::VsCode { extension_id, .. } => extension_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FilteredIconThemeChoice {
+    pub choice: IconThemeChoice,
+    pub fuzzy: FuzzyMatch,
+}
 
 #[derive(Debug, Clone)]
 pub enum ThemePickerChoice {
@@ -59,13 +91,14 @@ pub struct FilteredCommand {
 pub enum OverlayKind {
     CommandPalette,
     ThemePicker,
+    IconThemePicker,
     GoToLine,
     ShortcutsHelp,
     QuitConfirm,
 }
 
-/// VS Code Command Palette (`Ctrl+Shift+P` / `F1`), Theme Selector (`Alt+T`), Go to Line (`Ctrl+G`),
-/// Help (`F2`), & Quit Confirm.
+/// VS Code Command Palette (`Ctrl+Shift+P` / `F1`), Theme Selector (`Alt+T`), Icon Theme Selector,
+/// Go to Line (`Ctrl+G`), Help (`F2`), & Quit Confirm.
 pub struct CommandPaletteState {
     pub open: Option<OverlayKind>,
     pub query: String,
@@ -77,6 +110,9 @@ pub struct CommandPaletteState {
     pub theme_choices: Vec<ThemePickerChoice>,
     pub filtered_themes: Vec<FilteredThemeChoice>,
     pub active_theme_name: String,
+    pub icon_theme_choices: Vec<IconThemeChoice>,
+    pub filtered_icon_themes: Vec<FilteredIconThemeChoice>,
+    pub active_icon_theme_name: String,
     pub modal_area: Rect,
     pub list_area: Rect,
     pub unsaved_files: Vec<String>,
@@ -253,6 +289,38 @@ impl CommandPaletteState {
                 "Ctrl+` / Ctrl+J",
                 Action::ToggleTerminal,
             ),
+            cmd(
+                "Terminal",
+                "Create New Terminal Session",
+                "",
+                Action::NewTerminal,
+            ),
+            cmd(
+                "Terminal",
+                "Rename Active Terminal Alias",
+                "F2",
+                Action::RenameTerminal,
+            ),
+            cmd(
+                "View",
+                "Widen File Explorer Sidebar",
+                "Alt+Shift+Right",
+                Action::WidenSidebar,
+            ),
+            cmd(
+                "View",
+                "Narrow File Explorer Sidebar",
+                "Alt+Shift+Left",
+                Action::NarrowSidebar,
+            ),
+            cmd("View", "Zoom In", "Ctrl+= / Ctrl+ScrollUp", Action::ZoomIn),
+            cmd(
+                "View",
+                "Zoom Out",
+                "Ctrl+- / Ctrl+ScrollDown",
+                Action::ZoomOut,
+            ),
+            cmd("View", "Reset Zoom (100%)", "Ctrl+0", Action::ZoomReset),
             cmd("View", "Toggle Word Wrap", "Alt+Z", Action::ToggleWordWrap),
             cmd(
                 "View",
@@ -296,6 +364,12 @@ impl CommandPaletteState {
                 "Alt+T",
                 Action::OpenThemePicker,
             ),
+            cmd(
+                "Icon Theme",
+                "Select VS Code File Icon Theme (Live Preview)",
+                "",
+                Action::OpenIconThemePicker,
+            ),
             cmd("Theme", "Cycle Color Theme", "", Action::NextTheme),
             cmd(
                 "Help",
@@ -337,6 +411,9 @@ impl CommandPaletteState {
             theme_choices,
             filtered_themes: Vec::new(),
             active_theme_name: ThemeId::OneDarkPro.name().to_string(),
+            icon_theme_choices: vec![IconThemeChoice::Builtin],
+            filtered_icon_themes: Vec::new(),
+            active_icon_theme_name: "Built-in vcode Icons".to_string(),
             modal_area: Rect::default(),
             list_area: Rect::default(),
             unsaved_files: Vec::new(),
@@ -345,7 +422,11 @@ impl CommandPaletteState {
         state
     }
 
-    pub fn sync_custom_themes(&mut self, themes: &[InstalledThemeEntry]) {
+    pub fn sync_custom_themes(
+        &mut self,
+        themes: &[InstalledThemeEntry],
+        icon_themes: &[InstalledIconThemeEntry],
+    ) {
         self.custom_theme_commands = themes
             .iter()
             .map(|t| PaletteCommand {
@@ -354,6 +435,12 @@ impl CommandPaletteState {
                 shortcut: String::new(),
                 action: Action::ApplyCustomTheme(t.path.clone(), t.label.clone()),
             })
+            .chain(icon_themes.iter().map(|it| PaletteCommand {
+                category: "Icon Theme (VS Code)".to_string(),
+                label: format!("{} ({})", it.label, it.extension_id),
+                shortcut: String::new(),
+                action: Action::ApplyIconTheme(Some((it.path.clone(), it.label.clone()))),
+            }))
             .collect();
 
         self.theme_choices = ThemeId::ALL
@@ -366,7 +453,57 @@ impl CommandPaletteState {
             }))
             .collect();
 
+        self.icon_theme_choices = std::iter::once(IconThemeChoice::Builtin)
+            .chain(icon_themes.iter().map(|t| IconThemeChoice::VsCode {
+                label: t.label.clone(),
+                extension_id: t.extension_id.clone(),
+                path: t.path.clone(),
+            }))
+            .collect();
+
         self.refresh();
+    }
+
+    pub fn open_icon_theme_picker(&mut self, current_name: &str) {
+        self.open = Some(OverlayKind::IconThemePicker);
+        self.active_icon_theme_name = current_name.to_string();
+        self.query.clear();
+        self.scroll = 0;
+        self.refresh_icon_themes();
+        if let Some(idx) = self
+            .filtered_icon_themes
+            .iter()
+            .position(|t| t.choice.display_name().eq_ignore_ascii_case(current_name))
+        {
+            self.selected = idx;
+        } else {
+            self.selected = 0;
+        }
+    }
+
+    pub fn refresh_icon_themes(&mut self) {
+        self.filtered_icon_themes.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        for choice in &self.icon_theme_choices {
+            let haystack = format!("{} {}", choice.display_name(), choice.source_badge());
+            if let Some(m) = fuzzy_match(&self.query, &haystack) {
+                self.filtered_icon_themes.push(FilteredIconThemeChoice {
+                    choice: choice.clone(),
+                    fuzzy: m,
+                });
+            }
+        }
+        if !self.query.trim().is_empty() {
+            self.filtered_icon_themes
+                .sort_by(|a, b| b.fuzzy.score.cmp(&a.fuzzy.score));
+        }
+    }
+
+    pub fn selected_icon_theme_choice(&self) -> Option<&IconThemeChoice> {
+        self.filtered_icon_themes
+            .get(self.selected)
+            .map(|f| &f.choice)
     }
 
     pub fn open_palette(&mut self) {
@@ -477,6 +614,11 @@ impl CommandPaletteState {
             }
             Some(OverlayKind::ThemePicker) => {
                 if self.selected + 1 < self.filtered_themes.len() {
+                    self.selected += 1;
+                }
+            }
+            Some(OverlayKind::IconThemePicker) => {
+                if self.selected + 1 < self.filtered_icon_themes.len() {
                     self.selected += 1;
                 }
             }

@@ -34,6 +34,13 @@ pub struct InstalledThemeEntry {
     pub extension_id: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct InstalledIconThemeEntry {
+    pub label: String,
+    pub path: PathBuf,
+    pub extension_id: String,
+}
+
 enum ExtensionEvent {
     SearchResults {
         req_id: u64,
@@ -46,10 +53,11 @@ enum ExtensionEvent {
         message: String,
         linter_tag: Option<String>,
         discovered_themes: Vec<InstalledThemeEntry>,
+        discovered_icon_themes: Vec<InstalledIconThemeEntry>,
     },
 }
 
-/// Open VSX Marketplace (`open-vsx.org`) + Bun-powered Linter Installer + `.vsix` Theme Loader.
+/// Open VSX Marketplace (`open-vsx.org`) + Bun-powered Linter Installer + `.vsix` Color & Icon Theme Loader.
 pub struct ExtensionsState {
     pub open: bool,
     pub query: String,
@@ -60,6 +68,7 @@ pub struct ExtensionsState {
     pub results: Vec<MarketplaceExtension>,
     pub installed_ids: Vec<String>,
     pub installed_themes: Vec<InstalledThemeEntry>,
+    pub installed_icon_themes: Vec<InstalledIconThemeEntry>,
     req_counter: u64,
     tx: mpsc::Sender<ExtensionEvent>,
     rx: mpsc::Receiver<ExtensionEvent>,
@@ -85,6 +94,7 @@ impl ExtensionsState {
             results: curated_extensions(),
             installed_ids: Vec::new(),
             installed_themes: Vec::new(),
+            installed_icon_themes: Vec::new(),
             req_counter: 0,
             tx,
             rx,
@@ -137,6 +147,7 @@ impl ExtensionsState {
     pub fn rescan_installed(&mut self) {
         self.installed_ids.clear();
         self.installed_themes.clear();
+        self.installed_icon_themes.clear();
 
         // 1. Scan extensions installed directly inside vcode (~/.config/vcode/extensions).
         let vcode_dir = UserConfig::extensions_dir();
@@ -149,35 +160,44 @@ impl ExtensionsState {
                 self.installed_ids.push(ext_id.clone());
                 self.installed_themes
                     .extend(scan_themes_in_extension(&entry.path(), &ext_id));
+                self.installed_icon_themes
+                    .extend(scan_icon_themes_in_extension(&entry.path(), &ext_id));
             }
         }
         self.installed_ids.sort();
 
-        // 2. Also auto-discover VS Code themes already installed on this machine
-        //    (~/.vscode/extensions and ~/.vscode-oss/extensions) so users get instant theme compatibility!
+        // 2. Auto-discover VS Code color & icon themes already installed on this machine
+        //    (~/.vscode/extensions and ~/.vscode-oss/extensions).
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             for vscode_ext_root in [
                 home.join(".vscode").join("extensions"),
                 home.join(".vscode-oss").join("extensions"),
             ] {
                 if let Ok(entries) = fs::read_dir(&vscode_ext_root) {
-                    for entry in entries.flatten() {
-                        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                            continue;
-                        }
+                    let mut dirs: Vec<_> = entries
+                        .flatten()
+                        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                        .collect();
+                    // Sort descending so newer extension versions appear first.
+                    dirs.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+                    for entry in dirs {
                         let folder = entry.file_name().to_string_lossy().into_owned();
                         let tag = format!("VS Code · {folder}");
                         self.installed_themes
                             .extend(scan_themes_in_vscode_dir(&entry.path(), &tag));
+                        self.installed_icon_themes
+                            .extend(scan_icon_themes_in_vscode_dir(&entry.path(), &tag));
                     }
                 }
             }
         }
 
-        // Deduplicate by theme path.
         let mut seen = std::collections::HashSet::new();
         self.installed_themes
             .retain(|t| seen.insert(t.path.clone()));
+        let mut seen_icons = std::collections::HashSet::new();
+        self.installed_icon_themes
+            .retain(|t| seen_icons.insert(t.label.to_lowercase()));
     }
 
     pub fn trigger_search(&mut self) {
@@ -236,13 +256,14 @@ impl ExtensionsState {
         thread::spawn(move || {
             let outcome = install_extension_blocking(&ext);
             match outcome {
-                Ok((msg, themes)) => {
+                Ok((msg, themes, icon_themes)) => {
                     let _ = tx.send(ExtensionEvent::InstallFinished {
                         ext_id: ext.id,
                         ok: true,
                         message: msg,
                         linter_tag: ext.linter_tag,
                         discovered_themes: themes,
+                        discovered_icon_themes: icon_themes,
                     });
                 }
                 Err(err) => {
@@ -252,6 +273,7 @@ impl ExtensionsState {
                         message: err,
                         linter_tag: None,
                         discovered_themes: Vec::new(),
+                        discovered_icon_themes: Vec::new(),
                     });
                 }
             }
@@ -272,8 +294,17 @@ impl ExtensionsState {
     }
 
     /// Polls background Open VSX search/install tasks.
-    /// Returns `Some((toast_msg, is_ok, optional_linter_tag, first_installed_theme))`.
-    pub fn poll(&mut self) -> Option<(String, bool, Option<String>, Option<InstalledThemeEntry>)> {
+    /// Returns `Some((toast_msg, is_ok, optional_linter_tag, first_color_theme, first_icon_theme))`.
+    #[allow(clippy::type_complexity)]
+    pub fn poll(
+        &mut self,
+    ) -> Option<(
+        String,
+        bool,
+        Option<String>,
+        Option<InstalledThemeEntry>,
+        Option<InstalledIconThemeEntry>,
+    )> {
         let mut toast_out = None;
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -304,20 +335,23 @@ impl ExtensionsState {
                     message,
                     linter_tag,
                     discovered_themes,
+                    discovered_icon_themes,
                 } => {
                     self.loading = false;
                     self.status_line = message.clone();
                     if ok {
                         self.rescan_installed();
                         let first_theme = discovered_themes.into_iter().next();
+                        let first_icon_theme = discovered_icon_themes.into_iter().next();
                         toast_out = Some((
                             format!("{ext_id}: {message}"),
                             true,
                             linter_tag,
                             first_theme,
+                            first_icon_theme,
                         ));
                     } else {
-                        toast_out = Some((format!("{ext_id}: {message}"), false, None, None));
+                        toast_out = Some((format!("{ext_id}: {message}"), false, None, None, None));
                     }
                 }
             }
@@ -403,6 +437,58 @@ fn scan_themes_in_extension(ext_dir: &Path, ext_id: &str) -> Vec<InstalledThemeE
     let base = ext_dir.join("extension");
     let pkg_path = base.join("package.json");
     scan_themes_from_package_json(&pkg_path, &base, ext_id)
+}
+
+fn scan_icon_themes_in_vscode_dir(ext_dir: &Path, tag: &str) -> Vec<InstalledIconThemeEntry> {
+    let pkg_path = ext_dir.join("package.json");
+    scan_icon_themes_from_package_json(&pkg_path, ext_dir, tag)
+}
+
+fn scan_icon_themes_in_extension(ext_dir: &Path, ext_id: &str) -> Vec<InstalledIconThemeEntry> {
+    let base = ext_dir.join("extension");
+    let pkg_path = base.join("package.json");
+    scan_icon_themes_from_package_json(&pkg_path, &base, ext_id)
+}
+
+fn scan_icon_themes_from_package_json(
+    pkg_path: &Path,
+    base_dir: &Path,
+    ext_id: &str,
+) -> Vec<InstalledIconThemeEntry> {
+    let Ok(raw) = fs::read_to_string(pkg_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(themes) = val
+        .get("contributes")
+        .and_then(|c| c.get("iconThemes"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for t in themes {
+        let Some(rel_path) = t.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let label = t
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or(ext_id)
+            .to_string();
+        let abs = base_dir.join(rel_path.trim_start_matches("./"));
+        if abs.exists() {
+            out.push(InstalledIconThemeEntry {
+                label,
+                path: abs,
+                extension_id: ext_id.to_string(),
+            });
+        }
+    }
+    out
 }
 
 fn scan_themes_from_package_json(
@@ -519,9 +605,17 @@ fn search_open_vsx(query: &str) -> Result<Vec<MarketplaceExtension>, String> {
     Ok(out)
 }
 
+#[allow(clippy::type_complexity)]
 fn install_extension_blocking(
     ext: &MarketplaceExtension,
-) -> Result<(String, Vec<InstalledThemeEntry>), String> {
+) -> Result<
+    (
+        String,
+        Vec<InstalledThemeEntry>,
+        Vec<InstalledIconThemeEntry>,
+    ),
+    String,
+> {
     let ext_root = UserConfig::extensions_dir().join(&ext.id);
     fs::create_dir_all(&ext_root).map_err(|e| format!("mkdir failed: {e}"))?;
 
@@ -555,6 +649,7 @@ fn install_extension_blocking(
     };
 
     let mut discovered_themes = Vec::new();
+    let mut discovered_icon_themes = Vec::new();
     if let Some(url) = download_url {
         let tmp_vsix = std::env::temp_dir().join(format!("vcode-{}.vsix", ext.id));
         let dl = Command::new("curl")
@@ -575,12 +670,20 @@ fn install_extension_blocking(
             let _ = fs::remove_file(&tmp_vsix);
             if unzip.status.success() {
                 discovered_themes = scan_themes_in_extension(&ext_root, &ext.id);
+                discovered_icon_themes = scan_icon_themes_in_extension(&ext_root, &ext.id);
                 if !discovered_themes.is_empty() {
                     notes.push(format!(
-                        "loaded {} VS Code theme(s)",
+                        "loaded {} VS Code color theme(s)",
                         discovered_themes.len()
                     ));
-                } else {
+                }
+                if !discovered_icon_themes.is_empty() {
+                    notes.push(format!(
+                        "loaded {} VS Code icon theme(s)",
+                        discovered_icon_themes.len()
+                    ));
+                }
+                if discovered_themes.is_empty() && discovered_icon_themes.is_empty() {
                     notes.push("installed .vsix from Open VSX".to_string());
                 }
             }
@@ -593,7 +696,7 @@ fn install_extension_blocking(
     if notes.is_empty() {
         notes.push("activated".to_string());
     }
-    Ok((notes.join(" · "), discovered_themes))
+    Ok((notes.join(" · "), discovered_themes, discovered_icon_themes))
 }
 
 fn resolve_open_vsx_download_url(namespace: &str, name: &str) -> Option<String> {
@@ -648,6 +751,9 @@ fn infer_linter_hook(id: &str, display_name: &str) -> (Option<String>, Option<St
             Some("solidity".to_string()),
             "Linter (Solidity)".to_string(),
         );
+    }
+    if dlower.contains("icon") || lower.contains("icon") {
+        return (None, None, "Icon Theme".to_string());
     }
     if dlower.contains("theme") || lower.contains("theme") {
         return (None, None, "Color Theme".to_string());
@@ -740,6 +846,42 @@ fn curated_extensions() -> Vec<MarketplaceExtension> {
             bun_package: None,
             linter_tag: Some("solidity".to_string()),
             category: "Linter (Solidity)".to_string(),
+        },
+        MarketplaceExtension {
+            id: "PKief.material-icon-theme".to_string(),
+            namespace: "PKief".to_string(),
+            name: "material-icon-theme".to_string(),
+            display_name: "Material Icon Theme (VS Code Icons)".to_string(),
+            description: "The iconic Material Design file & folder icons for VS Code. Loads exact file/folder rules and authentic SVG colors live in vcode.".to_string(),
+            version: "latest".to_string(),
+            download_url: None,
+            bun_package: None,
+            linter_tag: None,
+            category: "Icon Theme".to_string(),
+        },
+        MarketplaceExtension {
+            id: "vscode-icons-team.vscode-icons".to_string(),
+            namespace: "vscode-icons-team".to_string(),
+            name: "vscode-icons".to_string(),
+            display_name: "vscode-icons (Open VSX Icon Theme)".to_string(),
+            description: "Classic vscode-icons file & folder theme downloaded from Open VSX and applied live.".to_string(),
+            version: "latest".to_string(),
+            download_url: None,
+            bun_package: None,
+            linter_tag: None,
+            category: "Icon Theme".to_string(),
+        },
+        MarketplaceExtension {
+            id: "miguelsolorio.symbols".to_string(),
+            namespace: "miguelsolorio".to_string(),
+            name: "symbols".to_string(),
+            display_name: "Symbols Icon Theme (Open VSX)".to_string(),
+            description: "Minimalist Symbols file & folder icon theme compatible with VS Code and vcode.".to_string(),
+            version: "latest".to_string(),
+            download_url: None,
+            bun_package: None,
+            linter_tag: None,
+            category: "Icon Theme".to_string(),
         },
         MarketplaceExtension {
             id: "zhuangtongfa.material-theme".to_string(),

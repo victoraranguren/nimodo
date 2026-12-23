@@ -77,6 +77,16 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
         category: "Theme",
     },
     ShortcutEntry {
+        keys: "Ctrl+Scroll / Ctrl+-/=",
+        label: "Zoom In / Zoom Out (Ctrl+0 Reset)",
+        category: "View",
+    },
+    ShortcutEntry {
+        keys: "Alt+Shift+Left/Right",
+        label: "Resize File Explorer (or Drag Border)",
+        category: "Layout",
+    },
+    ShortcutEntry {
         keys: "Alt+B",
         label: "Toggle Standard / Blockchain Mode",
         category: "Web3",
@@ -272,7 +282,9 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('`') | KeyCode::Char('j') => return Some(Action::ToggleTerminal),
             KeyCode::Char('\\') => return Some(Action::ToggleSplitEditor),
             KeyCode::Char(' ') => return Some(Action::TriggerCompletion),
-            KeyCode::Char('-') => return Some(Action::JumpBack),
+            KeyCode::Char('=' | '+') => return Some(Action::ZoomIn),
+            KeyCode::Char('-') => return Some(Action::ZoomOut),
+            KeyCode::Char('0') => return Some(Action::ZoomReset),
             KeyCode::Char('s') => return Some(Action::Save),
             KeyCode::Char('q') => return Some(Action::Quit),
             KeyCode::Char('n') => return Some(Action::NewFile),
@@ -305,6 +317,8 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
         match event.code {
             KeyCode::Up if shift => return Some(Action::DuplicateLineDown),
             KeyCode::Down if shift => return Some(Action::DuplicateLineDown),
+            KeyCode::Left if shift => return Some(Action::NarrowSidebar),
+            KeyCode::Right if shift => return Some(Action::WidenSidebar),
             KeyCode::Up => return Some(Action::MoveLineUp),
             KeyCode::Down => return Some(Action::MoveLineDown),
             KeyCode::Left => return Some(Action::PrevTab),
@@ -347,6 +361,8 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
 
     if alt && !ctrl {
         match event.code {
+            KeyCode::Left if shift => return Some(Action::NarrowSidebar),
+            KeyCode::Right if shift => return Some(Action::WidenSidebar),
             KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::OpenThemePicker),
             KeyCode::Char('d') | KeyCode::Char('D') => return Some(Action::OpenFileGitDiff),
             KeyCode::Char('\\') => return Some(Action::FocusOtherSplit),
@@ -393,6 +409,9 @@ pub fn map_global_shortcut(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('b') => return Some(Action::ToggleSidebar),
             KeyCode::Char('`') | KeyCode::Char('j') => return Some(Action::ToggleTerminal),
             KeyCode::Char('\\') => return Some(Action::ToggleSplitEditor),
+            KeyCode::Char('=' | '+') => return Some(Action::ZoomIn),
+            KeyCode::Char('-') => return Some(Action::ZoomOut),
+            KeyCode::Char('0') => return Some(Action::ZoomReset),
             KeyCode::Char('q') => return Some(Action::Quit),
             KeyCode::Char('s') if shift => return Some(Action::SaveAll),
             KeyCode::Char('S') => return Some(Action::SaveAll),
@@ -403,6 +422,8 @@ pub fn map_global_shortcut(event: KeyEvent) -> Option<Action> {
 
     if alt && !ctrl {
         match event.code {
+            KeyCode::Left if shift => return Some(Action::NarrowSidebar),
+            KeyCode::Right if shift => return Some(Action::WidenSidebar),
             KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::OpenThemePicker),
             KeyCode::Char('d') | KeyCode::Char('D') => return Some(Action::OpenFileGitDiff),
             KeyCode::Char('\\') => return Some(Action::FocusOtherSplit),

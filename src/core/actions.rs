@@ -54,9 +54,13 @@ pub enum Action {
 
     // Workbench views & modals
     ToggleSidebar,
+    WidenSidebar,
+    NarrowSidebar,
     FocusExplorer,
     FocusEditor,
     ToggleTerminal,
+    NewTerminal,
+    RenameTerminal,
     ToggleProblems,
     RunLinter,
     TriggerCompletion,
@@ -76,6 +80,7 @@ pub enum Action {
     OpenGlobalSearch,
     OpenCommandPalette,
     OpenThemePicker,
+    OpenIconThemePicker,
     OpenFind,
     OpenReplace,
     OpenGoToLine,
@@ -88,9 +93,13 @@ pub enum Action {
     ToggleWordWrap,
     ToggleErrorLens,
     CycleIconMode,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     NextTheme,
     SetTheme(ThemeId),
     ApplyCustomTheme(std::path::PathBuf, String),
+    ApplyIconTheme(Option<(std::path::PathBuf, String)>),
 
     // App lifecycle
     Quit,

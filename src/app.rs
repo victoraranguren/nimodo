@@ -12,10 +12,13 @@ use crate::core::clipboard::ClipboardService;
 use crate::core::config::UserConfig;
 use crate::core::keymap::{map_editor_key, map_global_shortcut};
 use crate::core::theme::{Theme, ThemeId};
+use crate::core::zoom::{apply_terminal_zoom, clamp_zoom, zoom_percent};
 use crate::features::blockchain::view::render_blockchain_modal;
 use crate::features::blockchain::{BlockchainState, WorkbenchMode};
 use crate::features::command_palette::view::render_overlay;
-use crate::features::command_palette::{CommandPaletteState, OverlayKind, ThemePickerChoice};
+use crate::features::command_palette::{
+    CommandPaletteState, IconThemeChoice, OverlayKind, ThemePickerChoice,
+};
 use crate::features::diagnostics::DiagnosticsState;
 use crate::features::diagnostics::view::render_problems_panel;
 use crate::features::editor::view::render_editor;
@@ -35,6 +38,7 @@ use crate::features::quick_open::QuickOpenState;
 use crate::features::quick_open::view::render_quick_open;
 use crate::features::status_bar::view::{StatusBarGeometry, render_status_bar};
 use crate::features::status_bar::{StatusBarState, ToastKind};
+use crate::shared::icon_theme::VsCodeIconTheme;
 use crate::shared::icons::IconMode;
 use crate::shared::rect_ext::contains_point;
 
@@ -71,6 +75,8 @@ pub struct App {
     pub theme_id: ThemeId,
     pub active_theme: Theme,
     pub icon_mode: IconMode,
+    pub active_icon_theme: Option<VsCodeIconTheme>,
+    pub zoom_level: i8,
     pub editor: EditorState,
     pub explorer: ExplorerState,
     pub quick_open: QuickOpenState,
@@ -88,6 +94,8 @@ pub struct App {
     pub clipboard: ClipboardService,
     pub should_quit: bool,
     theme_backup: Option<(ThemeId, Theme)>,
+    icon_theme_backup: Option<Option<VsCodeIconTheme>>,
+    resizing_sidebar: bool,
     last_click: Option<(Instant, u16, u16, u8)>,
     dragging_editor: bool,
     last_ext_searched_query: String,
@@ -122,10 +130,19 @@ impl App {
         };
 
         let git = GitState::refresh(&workspace_root);
-        let explorer = ExplorerState::new(workspace_root.clone());
+        let mut explorer = ExplorerState::new(workspace_root.clone());
+        explorer.set_width(config.explorer_width);
         let extensions = ExtensionsState::new();
+        let active_icon_theme = config.icon_theme_path.as_deref().and_then(|p| {
+            let label = config.icon_theme_name.as_deref().unwrap_or("VS Code Icons");
+            VsCodeIconTheme::load(p, label)
+        });
+        let zoom_level = clamp_zoom(config.zoom_level);
         let mut palette = CommandPaletteState::new();
-        palette.sync_custom_themes(&extensions.installed_themes);
+        palette.sync_custom_themes(
+            &extensions.installed_themes,
+            &extensions.installed_icon_themes,
+        );
         let mut blockchain = BlockchainState::new(if web3_enabled {
             WorkbenchMode::Blockchain
         } else {
@@ -142,6 +159,8 @@ impl App {
             theme_id,
             active_theme,
             icon_mode,
+            active_icon_theme,
+            zoom_level,
             editor,
             explorer,
             quick_open: QuickOpenState::new(),
@@ -159,6 +178,8 @@ impl App {
             clipboard: ClipboardService::new(),
             should_quit: false,
             theme_backup: None,
+            icon_theme_backup: None,
+            resizing_sidebar: false,
             last_click: None,
             dragging_editor: false,
             last_ext_searched_query: String::new(),
@@ -240,9 +261,13 @@ impl App {
 
         if self.extensions.take_dirty() {
             dirty = true;
-            if let Some((msg, ok, maybe_linter, maybe_theme)) = self.extensions.poll() {
-                self.palette
-                    .sync_custom_themes(&self.extensions.installed_themes);
+            if let Some((msg, ok, maybe_linter, maybe_theme, maybe_icon_theme)) =
+                self.extensions.poll()
+            {
+                self.palette.sync_custom_themes(
+                    &self.extensions.installed_themes,
+                    &self.extensions.installed_icon_themes,
+                );
                 if let Some(linter) = maybe_linter
                     && !self.config.installed_linters.contains(&linter)
                 {
@@ -252,6 +277,9 @@ impl App {
                 }
                 if let Some(theme_entry) = maybe_theme {
                     self.apply_custom_theme(&theme_entry.path, &theme_entry.label);
+                }
+                if let Some(icon_entry) = maybe_icon_theme {
+                    self.apply_icon_theme(Some((icon_entry.path, icon_entry.label)));
                 }
                 self.status.notify(
                     msg,
@@ -327,7 +355,9 @@ impl App {
                 &self.git,
                 &theme,
                 self.focus == Focus::Explorer && !modal_open,
+                self.resizing_sidebar,
                 self.icon_mode,
+                self.active_icon_theme.as_ref(),
             );
             if explorer_cursor.is_some() {
                 cursor_target = explorer_cursor;
@@ -335,6 +365,7 @@ impl App {
             horizontal[2]
         } else {
             self.explorer.geometry.sidebar_area = Rect::default();
+            self.explorer.geometry.resize_border_rect = Rect::default();
             self.explorer.geometry.list_area = Rect::default();
             horizontal[1]
         };
@@ -382,6 +413,7 @@ impl App {
                 &theme,
                 self.focus == Focus::Editor && !modal_open,
                 self.icon_mode,
+                self.active_icon_theme.as_ref(),
             );
 
             let dock_cursor = match self.bottom_panel {
@@ -429,6 +461,7 @@ impl App {
                 &theme,
                 self.focus == Focus::Editor && !modal_open,
                 self.icon_mode,
+                self.active_icon_theme.as_ref(),
             );
             if cursor_target.is_none() {
                 cursor_target = editor_cursor;
@@ -448,6 +481,7 @@ impl App {
             self.diagnostics.counts(),
             self.diagnostics.running,
             active_lsp,
+            self.zoom_level,
             self.blockchain.mode,
             self.focus.label(),
             &theme,
@@ -537,6 +571,12 @@ impl App {
             self.preview_selected_theme();
             return;
         }
+        if self.palette.open == Some(OverlayKind::IconThemePicker) {
+            self.palette.query.push_str(single);
+            self.palette.refresh_icon_themes();
+            self.preview_selected_icon_theme();
+            return;
+        }
         if self.palette.open == Some(OverlayKind::GoToLine) {
             for ch in text.chars().filter(char::is_ascii_digit) {
                 self.palette.query.push(ch);
@@ -557,7 +597,11 @@ impl App {
             return;
         }
         if self.focus == Focus::Terminal {
-            self.terminal.write_str(text);
+            if let Some(buf) = &mut self.terminal.rename_input {
+                buf.push_str(single);
+            } else {
+                self.terminal.write_str(text);
+            }
             return;
         }
         if let Some(doc) = self.editor.active_doc_mut() {
@@ -633,8 +677,34 @@ impl App {
             return;
         }
 
-        // 4. Integrated Terminal focus.
+        // 4. Integrated Terminal focus (inline alias rename, multi-session shortcuts, scrollback, PTY input).
         if self.focus == Focus::Terminal {
+            if self.terminal.rename_input.is_some() {
+                match key.code {
+                    KeyCode::Esc => self.terminal.cancel_rename(),
+                    KeyCode::Enter => {
+                        if let Some(alias) = self.terminal.confirm_rename() {
+                            self.status.notify(
+                                format!("Terminal renamed to '{alias}' ✓"),
+                                ToastKind::Success,
+                            );
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        if let Some(buf) = &mut self.terminal.rename_input {
+                            buf.pop();
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        if let Some(buf) = &mut self.terminal.rename_input {
+                            buf.push(c);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+
             let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             if key.code == KeyCode::Esc {
                 self.focus = Focus::Editor;
@@ -644,8 +714,33 @@ impl App {
                 self.dispatch(Action::OpenCommandPalette);
                 return;
             }
+            if key.code == KeyCode::F(2) {
+                self.terminal.start_rename_active();
+                return;
+            }
             if ctrl && matches!(key.code, KeyCode::Char('`') | KeyCode::Char('j')) {
                 self.dispatch(Action::ToggleTerminal);
+                return;
+            }
+            if alt && matches!(key.code, KeyCode::Char('n' | 'N')) {
+                self.dispatch(Action::NewTerminal);
+                return;
+            }
+            if alt && key.code == KeyCode::Up {
+                self.terminal.select_prev_session();
+                return;
+            }
+            if alt && key.code == KeyCode::Down {
+                self.terminal.select_next_session();
+                return;
+            }
+            if ctrl && shift && matches!(key.code, KeyCode::Char('w' | 'W')) {
+                let idx = self.terminal.active;
+                if !self.terminal.close_session(idx) {
+                    self.bottom_panel = BottomPanelMode::Hidden;
+                    self.terminal.visible = false;
+                    self.focus = Focus::Editor;
+                }
                 return;
             }
             if shift && key.code == KeyCode::PageUp {
@@ -785,8 +880,10 @@ impl App {
             KeyCode::Char('i') if ctrl => self.extensions.install_selected(),
             KeyCode::Delete => {
                 if let Some(ext_id) = self.extensions.uninstall_selected() {
-                    self.palette
-                        .sync_custom_themes(&self.extensions.installed_themes);
+                    self.palette.sync_custom_themes(
+                        &self.extensions.installed_themes,
+                        &self.extensions.installed_icon_themes,
+                    );
                     self.status
                         .notify(format!("Uninstalled {ext_id}"), ToastKind::Info);
                 }
@@ -906,6 +1003,31 @@ impl App {
                     self.palette.query.push(c);
                     self.palette.refresh_themes();
                     self.preview_selected_theme();
+                }
+                _ => {}
+            },
+            Some(OverlayKind::IconThemePicker) => match key.code {
+                KeyCode::Esc => self.cancel_icon_theme_picker(),
+                KeyCode::Up => {
+                    self.palette.move_up();
+                    self.preview_selected_icon_theme();
+                }
+                KeyCode::Down => {
+                    self.palette.move_down();
+                    self.preview_selected_icon_theme();
+                }
+                KeyCode::Enter => {
+                    self.confirm_selected_icon_theme();
+                }
+                KeyCode::Backspace => {
+                    self.palette.query.pop();
+                    self.palette.refresh_icon_themes();
+                    self.preview_selected_icon_theme();
+                }
+                KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                    self.palette.query.push(c);
+                    self.palette.refresh_icon_themes();
+                    self.preview_selected_icon_theme();
                 }
                 _ => {}
             },
@@ -1058,6 +1180,21 @@ impl App {
         let col = mouse.column;
         let row = mouse.row;
 
+        // Global VS Code Ctrl + Mouse Wheel Zoom In / Zoom Out!
+        if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.dispatch(Action::ZoomIn);
+                    return;
+                }
+                MouseEventKind::ScrollDown => {
+                    self.dispatch(Action::ZoomOut);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if self.git.modal.open {
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
@@ -1127,17 +1264,22 @@ impl App {
         }
         if self.palette.open.is_some() {
             let is_theme_picker = self.palette.open == Some(OverlayKind::ThemePicker);
+            let is_icon_picker = self.palette.open == Some(OverlayKind::IconThemePicker);
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
                     self.palette.move_up();
                     if is_theme_picker {
                         self.preview_selected_theme();
+                    } else if is_icon_picker {
+                        self.preview_selected_icon_theme();
                     }
                 }
                 MouseEventKind::ScrollDown => {
                     self.palette.move_down();
                     if is_theme_picker {
                         self.preview_selected_theme();
+                    } else if is_icon_picker {
+                        self.preview_selected_icon_theme();
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) if is_theme_picker => {
@@ -1150,6 +1292,18 @@ impl App {
                         }
                     } else if !contains_point(self.palette.modal_area, col, row) {
                         self.cancel_theme_picker();
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) if is_icon_picker => {
+                    if contains_point(self.palette.list_area, col, row) {
+                        let rel = (row - self.palette.list_area.y) as usize;
+                        let idx = self.palette.scroll + rel;
+                        if idx < self.palette.filtered_icon_themes.len() {
+                            self.palette.selected = idx;
+                            self.confirm_selected_icon_theme();
+                        }
+                    } else if !contains_point(self.palette.modal_area, col, row) {
+                        self.cancel_icon_theme_picker();
                     }
                 }
                 _ => {}
@@ -1185,9 +1339,23 @@ impl App {
                     return;
                 }
 
-                // 0d. Clickable Theme pill on Status Bar -> opens Theme Selector menu.
+                // 0d. Clickable Zoom pill on Status Bar -> resets Zoom to 100%.
+                if contains_point(self.status_geom.zoom_rect, col, row) {
+                    self.dispatch(Action::ZoomReset);
+                    return;
+                }
+
+                // 0e. Clickable Theme pill on Status Bar -> opens Theme Selector menu.
                 if contains_point(self.status_geom.theme_rect, col, row) {
                     self.dispatch(Action::OpenThemePicker);
+                    return;
+                }
+
+                // 0f. Dragging right border of Explorer sidebar resizes its width smoothly!
+                if self.explorer.visible
+                    && contains_point(self.explorer.geometry.resize_border_rect, col, row)
+                {
+                    self.resizing_sidebar = true;
                     return;
                 }
 
@@ -1229,12 +1397,47 @@ impl App {
                     return;
                 }
 
-                // 3. Bottom Dock (Terminal or Problems).
+                // 3. Bottom Dock (Terminal with +New / Alias / Kill / Session list, or Problems).
                 if self.bottom_panel != BottomPanelMode::Hidden
                     && contains_point(self.bottom_area, col, row)
                 {
                     match self.bottom_panel {
-                        BottomPanelMode::Terminal => self.focus = Focus::Terminal,
+                        BottomPanelMode::Terminal => {
+                            self.focus = Focus::Terminal;
+                            if contains_point(self.terminal.geometry.new_btn_rect, col, row) {
+                                self.dispatch(Action::NewTerminal);
+                                return;
+                            }
+                            if contains_point(self.terminal.geometry.rename_btn_rect, col, row) {
+                                self.dispatch(Action::RenameTerminal);
+                                return;
+                            }
+                            if contains_point(self.terminal.geometry.kill_btn_rect, col, row) {
+                                let idx = self.terminal.active;
+                                if !self.terminal.close_session(idx) {
+                                    self.bottom_panel = BottomPanelMode::Hidden;
+                                    self.terminal.visible = false;
+                                    self.focus = Focus::Editor;
+                                }
+                                return;
+                            }
+                            for &(row_rect, close_rect, idx) in
+                                &self.terminal.geometry.session_hits.clone()
+                            {
+                                if contains_point(close_rect, col, row) {
+                                    if !self.terminal.close_session(idx) {
+                                        self.bottom_panel = BottomPanelMode::Hidden;
+                                        self.terminal.visible = false;
+                                        self.focus = Focus::Editor;
+                                    }
+                                    return;
+                                }
+                                if contains_point(row_rect, col, row) {
+                                    self.terminal.select_session(idx);
+                                    return;
+                                }
+                            }
+                        }
                         BottomPanelMode::Problems => {
                             self.focus = Focus::Problems;
                             if contains_point(self.diagnostics.list_area, col, row) {
@@ -1359,6 +1562,11 @@ impl App {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if self.resizing_sidebar {
+                    let new_w = col.saturating_sub(ACTIVITY_BAR_WIDTH).clamp(16, 64);
+                    self.explorer.set_width(new_w);
+                    return;
+                }
                 if self.dragging_editor && contains_point(self.editor.geometry.text_area, col, row)
                 {
                     let (target_line, target_col) = self.screen_to_doc_pos(col, row);
@@ -1368,6 +1576,11 @@ impl App {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.resizing_sidebar {
+                    self.resizing_sidebar = false;
+                    self.config.explorer_width = self.explorer.width;
+                    self.config.save();
+                }
                 self.dragging_editor = false;
             }
             MouseEventKind::ScrollUp => {
@@ -1552,6 +1765,19 @@ impl App {
                 self.palette
                     .open_theme_picker(&self.active_theme.display_name);
             }
+            Action::OpenIconThemePicker => {
+                self.quick_open.close();
+                self.extensions.close();
+                self.blockchain.close_modal();
+                self.git.close_diff_modal();
+                self.icon_theme_backup = Some(self.active_icon_theme.clone());
+                let cur_name = self
+                    .active_icon_theme
+                    .as_ref()
+                    .map_or("Built-in vcode Icons", |it| it.name.as_str())
+                    .to_string();
+                self.palette.open_icon_theme_picker(&cur_name);
+            }
             Action::OpenGoToLine => {
                 if self.editor.active_doc().is_some() {
                     self.quick_open.close();
@@ -1582,6 +1808,22 @@ impl App {
                     self.focus = Focus::Editor;
                 }
             }
+            Action::WidenSidebar => {
+                self.explorer.visible = true;
+                let w = self.explorer.widen();
+                self.config.explorer_width = w;
+                self.config.save();
+                self.status
+                    .notify(format!("Explorer width: {w} cols"), ToastKind::Info);
+            }
+            Action::NarrowSidebar => {
+                self.explorer.visible = true;
+                let w = self.explorer.narrow();
+                self.config.explorer_width = w;
+                self.config.save();
+                self.status
+                    .notify(format!("Explorer width: {w} cols"), ToastKind::Info);
+            }
             Action::FocusExplorer => {
                 self.explorer.visible = true;
                 self.focus = Focus::Explorer;
@@ -1611,6 +1853,35 @@ impl App {
                     }
                     self.focus = Focus::Terminal;
                 }
+            }
+            Action::NewTerminal => {
+                self.bottom_panel = BottomPanelMode::Terminal;
+                self.terminal.visible = true;
+                self.focus = Focus::Terminal;
+                match self.terminal.spawn_new_session(
+                    &self.workspace_root,
+                    self.terminal.height,
+                    80,
+                    None,
+                ) {
+                    Ok(idx) => {
+                        self.status.notify(
+                            format!("Opened terminal #{} (F2 to set alias)", idx + 1),
+                            ToastKind::Success,
+                        );
+                    }
+                    Err(e) => {
+                        self.terminal.spawn_error = Some(e.to_string());
+                        self.status.notify(e.to_string(), ToastKind::Error);
+                    }
+                }
+            }
+            Action::RenameTerminal => {
+                if self.bottom_panel != BottomPanelMode::Terminal {
+                    self.dispatch(Action::ToggleTerminal);
+                }
+                self.focus = Focus::Terminal;
+                self.terminal.start_rename_active();
             }
             Action::ToggleProblems => {
                 if self.bottom_panel == BottomPanelMode::Problems {
@@ -1712,6 +1983,10 @@ impl App {
                     ToastKind::Info,
                 );
             }
+            Action::ZoomIn => self.set_zoom_level(self.zoom_level.saturating_add(1)),
+            Action::ZoomOut => self.set_zoom_level(self.zoom_level.saturating_sub(1)),
+            Action::ZoomReset => self.set_zoom_level(0),
+            Action::ApplyIconTheme(opt) => self.apply_icon_theme(opt),
             Action::NextTheme => {
                 self.theme_id = self.theme_id.next();
                 self.active_theme = self.theme_id.palette();
@@ -1917,6 +2192,84 @@ impl App {
             self.active_theme = prev_theme;
         }
         self.palette.close();
+    }
+
+    fn preview_selected_icon_theme(&mut self) {
+        let Some(choice) = self.palette.selected_icon_theme_choice().cloned() else {
+            return;
+        };
+        match choice {
+            IconThemeChoice::Builtin => {
+                self.active_icon_theme = None;
+            }
+            IconThemeChoice::VsCode { path, label, .. } => {
+                if let Some(loaded) = VsCodeIconTheme::load(&path, &label) {
+                    self.active_icon_theme = Some(loaded);
+                }
+            }
+        }
+    }
+
+    fn confirm_selected_icon_theme(&mut self) {
+        let Some(choice) = self.palette.selected_icon_theme_choice().cloned() else {
+            self.palette.close();
+            self.icon_theme_backup = None;
+            return;
+        };
+        self.icon_theme_backup = None;
+        self.palette.close();
+        match choice {
+            IconThemeChoice::Builtin => self.apply_icon_theme(None),
+            IconThemeChoice::VsCode { path, label, .. } => {
+                self.apply_icon_theme(Some((path, label)));
+            }
+        }
+    }
+
+    fn cancel_icon_theme_picker(&mut self) {
+        if let Some(prev) = self.icon_theme_backup.take() {
+            self.active_icon_theme = prev;
+        }
+        self.palette.close();
+    }
+
+    fn apply_icon_theme(&mut self, opt: Option<(PathBuf, String)>) {
+        match opt {
+            None => {
+                self.active_icon_theme = None;
+                self.config.icon_theme_name = None;
+                self.config.icon_theme_path = None;
+                self.config.save();
+                self.status
+                    .notify("File Icon Theme: Built-in vcode Icons", ToastKind::Success);
+            }
+            Some((path, label)) => {
+                if let Some(loaded) = VsCodeIconTheme::load(&path, &label) {
+                    self.active_icon_theme = Some(loaded);
+                    self.config.icon_theme_name = Some(label.clone());
+                    self.config.icon_theme_path = Some(path);
+                    self.config.save();
+                    self.status
+                        .notify(format!("File Icon Theme: {label} ✓"), ToastKind::Success);
+                } else {
+                    self.status.notify(
+                        format!("Could not load VS Code icon theme '{label}'"),
+                        ToastKind::Error,
+                    );
+                }
+            }
+        }
+    }
+
+    fn set_zoom_level(&mut self, target: i8) {
+        let clamped = clamp_zoom(target);
+        self.zoom_level = clamped;
+        self.config.zoom_level = clamped;
+        self.config.save();
+        let backend = apply_terminal_zoom(clamped);
+        let pct = zoom_percent(clamped);
+        self.status
+            .notify(format!("Zoom: {pct}% ({backend})"), ToastKind::Info);
     }
 
     fn jump_git_hunk(&mut self, forward: bool) {
@@ -2706,6 +3059,186 @@ mod tests {
         // Toggling split off closes it cleanly.
         app.dispatch(Action::ToggleSplitEditor);
         assert!(!app.editor.split_open);
+    }
+
+    #[test]
+    fn sidebar_resizes_by_mouse_drag_and_keyboard_shortcuts() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.explorer.set_width(30);
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("initial draw");
+
+        // Grab right border of Explorer and drag right to column 48 -> width = 44.
+        let border = app.explorer.geometry.resize_border_rect;
+        assert!(border.width > 0);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: border.x,
+            row: border.y + 4,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 48,
+            row: border.y + 4,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.explorer.width, 44);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 48,
+            row: border.y + 4,
+            modifiers: KeyModifiers::NONE,
+        }));
+
+        // Keyboard widen & narrow clamp cleanly.
+        app.dispatch(Action::WidenSidebar);
+        assert_eq!(app.explorer.width, 47);
+        app.dispatch(Action::NarrowSidebar);
+        assert_eq!(app.explorer.width, 44);
+    }
+
+    #[test]
+    fn ctrl_scroll_and_keys_zoom_in_out_and_reset_via_status_pill() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.zoom_level = 0;
+
+        // Ctrl + ScrollUp zooms in twice.
+        for _ in 0..2 {
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 60,
+                row: 15,
+                modifiers: KeyModifiers::CONTROL,
+            }));
+        }
+        assert_eq!(app.zoom_level, 2);
+
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("zoomed draw");
+
+        // Status Bar shows clickable zoom pill; clicking it resets zoom to 0 (100%).
+        let zr = app.status_geom.zoom_rect;
+        assert!(zr.width > 0);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: zr.x + 1,
+            row: zr.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.zoom_level, 0);
+
+        // Ctrl + ScrollDown zooms out.
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 60,
+            row: 15,
+            modifiers: KeyModifiers::CONTROL,
+        }));
+        assert_eq!(app.zoom_level, -1);
+    }
+
+    #[test]
+    fn icon_theme_picker_renders_and_closes_cleanly() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).expect("backend");
+
+        app.dispatch(Action::OpenIconThemePicker);
+        assert_eq!(app.palette.open, Some(OverlayKind::IconThemePicker));
+        terminal
+            .draw(|f| app.render(f))
+            .expect("icon theme picker draw");
+
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert_eq!(app.palette.open, None);
+    }
+
+    #[test]
+    fn multi_terminal_panel_creates_sessions_renames_alias_and_switches() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).expect("backend");
+
+        // Create two independent PTY terminal sessions.
+        app.dispatch(Action::NewTerminal);
+        assert_eq!(app.terminal.sessions.len(), 1);
+        terminal.draw(|f| app.render(f)).expect("term 1 draw");
+
+        // Click `[ + New ]` button on header to spawn terminal #2!
+        let new_btn = app.terminal.geometry.new_btn_rect;
+        assert!(new_btn.width > 0);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: new_btn.x + 1,
+            row: new_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.terminal.sessions.len(), 2);
+        assert_eq!(app.terminal.active, 1);
+        terminal.draw(|f| app.render(f)).expect("term 2 draw");
+
+        // Click `[ ✎ Alias ]`, type "anvil", press Enter.
+        let alias_btn = app.terminal.geometry.rename_btn_rect;
+        assert!(alias_btn.width > 0);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: alias_btn.x + 1,
+            row: alias_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.terminal.rename_input.is_some());
+        app.terminal.rename_input = Some("anvil".to_string());
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(
+            app.terminal.active_session().map(|s| s.alias.as_str()),
+            Some("anvil")
+        );
+        terminal.draw(|f| app.render(f)).expect("term renamed draw");
+
+        // Click session 0 in the right-side sessions sidebar to switch back.
+        let (row0, _, idx0) = app.terminal.geometry.session_hits[0];
+        assert_eq!(idx0, 0);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row0.x + 2,
+            row: row0.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.terminal.active, 0);
     }
 
     #[test]

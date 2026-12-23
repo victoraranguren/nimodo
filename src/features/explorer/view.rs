@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use crate::core::theme::Theme;
 use crate::features::explorer::{ActivityIcon, ExplorerPromptKind, ExplorerState};
 use crate::features::git::{GitFileStatus, GitState};
+use crate::shared::icon_theme::VsCodeIconTheme;
 use crate::shared::icons::{
     IconMode, IconTint, activity_blockchain_icon, activity_explorer_icon, activity_extensions_icon,
     activity_help_icon, activity_palette_icon, activity_problems_icon, activity_quit_icon,
@@ -144,7 +145,8 @@ pub fn render_activity_bar(
     }
 }
 
-/// Renders the VS Code File Explorer sidebar.
+/// Renders the VS Code File Explorer sidebar (supports VS Code Icon Themes & drag-resize border).
+#[allow(clippy::too_many_arguments)]
 pub fn render_explorer(
     frame: &mut Frame,
     area: Rect,
@@ -152,9 +154,17 @@ pub fn render_explorer(
     git: &GitState,
     theme: &Theme,
     focused: bool,
+    resizing_border: bool,
     icon_mode: IconMode,
+    icon_theme: Option<&VsCodeIconTheme>,
 ) -> Option<(u16, u16)> {
     explorer.geometry.sidebar_area = area;
+    explorer.geometry.resize_border_rect = Rect::new(
+        area.x + area.width.saturating_sub(2),
+        area.y,
+        2.min(area.width),
+        area.height,
+    );
 
     let root_name = explorer
         .root
@@ -163,7 +173,9 @@ pub fn render_explorer(
         .unwrap_or("WORKSPACE")
         .to_uppercase();
 
-    let border_color = if focused {
+    let border_color = if resizing_border {
+        theme.accent_secondary
+    } else if focused {
         theme.border_focused
     } else {
         theme.border
@@ -235,21 +247,33 @@ pub fn render_explorer(
 
         if entry.is_dir {
             let chev = chevron_icon(entry.expanded, icon_mode);
-            let folder = dir_icon(entry.expanded, icon_mode);
+            let (folder, folder_color) = icon_theme
+                .and_then(|it| it.resolve_folder(&entry.name, entry.expanded, icon_mode))
+                .unwrap_or_else(|| {
+                    (
+                        dir_icon(entry.expanded, icon_mode).to_string(),
+                        IconTint::Folder.color(),
+                    )
+                });
             spans.push(Span::styled(
                 format!("{chev} "),
                 Style::default().fg(theme.fg_dim).bg(bg),
             ));
             spans.push(Span::styled(
                 format!("{folder} "),
-                Style::default().fg(IconTint::Folder.color()).bg(bg),
+                Style::default().fg(folder_color).bg(bg),
             ));
         } else {
-            let (icon, tint) = file_icon(&entry.path, icon_mode);
+            let (icon, icon_color) = icon_theme
+                .and_then(|it| it.resolve_file(&entry.path, icon_mode))
+                .unwrap_or_else(|| {
+                    let (ic, tint) = file_icon(&entry.path, icon_mode);
+                    (ic.to_string(), tint.color())
+                });
             spans.push(Span::styled("  ", Style::default().bg(bg)));
             spans.push(Span::styled(
                 format!("{icon} "),
-                Style::default().fg(tint.color()).bg(bg),
+                Style::default().fg(icon_color).bg(bg),
             ));
         }
 

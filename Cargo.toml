@@ -1,6 +1,6 @@
 [package]
 name = "vcode"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 authors = ["Victor Aranguren"]
 description = "VS Code-inspired terminal code editor in Rust — zero Vim modes, full VS Code themes, Open VSX, and Standard/Blockchain (Solana + EVM) modes."

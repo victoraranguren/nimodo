@@ -12,57 +12,24 @@ use ratatui::layout::Rect;
 
 use crate::core::error::VCodeError;
 
-/// Interactive bottom-panel terminal powered by `portable-pty` and `vt100`.
-pub struct IntegratedTerminal {
-    pub visible: bool,
-    pub height: u16,
-    pub area: Rect,
+/// Individual PTY terminal session with its own shell, alias, scrollback, and vt100 screen.
+pub struct TerminalSession {
+    pub alias: String,
     pub scrollback_offset: usize,
     parser: Option<Arc<Mutex<vt100::Parser>>>,
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
-    dirty: Arc<AtomicBool>,
     last_size: (u16, u16),
-    pub shell_label: String,
-    pub spawn_error: Option<String>,
 }
 
-impl Default for IntegratedTerminal {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl IntegratedTerminal {
-    pub fn new() -> Self {
-        Self {
-            visible: false,
-            height: 12,
-            area: Rect::default(),
-            scrollback_offset: 0,
-            parser: None,
-            writer: None,
-            master: None,
-            dirty: Arc::new(AtomicBool::new(false)),
-            last_size: (0, 0),
-            shell_label: std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string()),
-            spawn_error: None,
-        }
-    }
-
-    pub fn is_running(&self) -> bool {
-        self.parser.is_some()
-    }
-
-    pub fn take_dirty(&self) -> bool {
-        self.dirty.swap(false, Ordering::AcqRel)
-    }
-
-    pub fn ensure_started(&mut self, cwd: &Path, rows: u16, cols: u16) -> Result<(), VCodeError> {
-        if self.parser.is_some() {
-            return Ok(());
-        }
-
+impl TerminalSession {
+    fn spawn(
+        cwd: &Path,
+        rows: u16,
+        cols: u16,
+        alias_override: Option<String>,
+        dirty: Arc<AtomicBool>,
+    ) -> Result<Self, VCodeError> {
         let rows = rows.max(4);
         let cols = cols.max(20);
         let pty_system = native_pty_system();
@@ -76,7 +43,7 @@ impl IntegratedTerminal {
             .map_err(|e| VCodeError::TerminalSpawn(e.to_string()))?;
 
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-        self.shell_label = Path::new(&shell)
+        let shell_label = Path::new(&shell)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("shell")
@@ -102,7 +69,6 @@ impl IntegratedTerminal {
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 500)));
         let parser_bg = Arc::clone(&parser);
-        let dirty_bg = Arc::clone(&self.dirty);
 
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -113,17 +79,20 @@ impl IntegratedTerminal {
                 if let Ok(mut guard) = parser_bg.lock() {
                     guard.process(&buf[..n]);
                 }
-                dirty_bg.store(true, Ordering::Release);
+                dirty.store(true, Ordering::Release);
             }
-            dirty_bg.store(true, Ordering::Release);
+            dirty.store(true, Ordering::Release);
         });
 
-        self.parser = Some(parser);
-        self.writer = Some(writer);
-        self.master = Some(pair.master);
-        self.last_size = (rows, cols);
-        self.spawn_error = None;
-        Ok(())
+        let alias = alias_override.unwrap_or(shell_label);
+        Ok(Self {
+            alias,
+            scrollback_offset: 0,
+            parser: Some(parser),
+            writer: Some(writer),
+            master: Some(pair.master),
+            last_size: (rows, cols),
+        })
     }
 
     pub fn resize_if_needed(&mut self, rows: u16, cols: u16) {
@@ -181,22 +150,6 @@ impl IntegratedTerminal {
         }
     }
 
-    pub fn send_key(&mut self, event: KeyEvent) {
-        if event.kind == KeyEventKind::Release {
-            return;
-        }
-        self.scroll_to_bottom();
-        let bytes = encode_key_event(event);
-        if bytes.is_empty() {
-            return;
-        }
-        self.write_raw(&bytes);
-    }
-
-    pub fn write_str(&mut self, text: &str) {
-        self.write_raw(text.as_bytes());
-    }
-
     fn write_raw(&mut self, bytes: &[u8]) {
         if let Some(writer) = &mut self.writer {
             let _ = writer.write_all(bytes);
@@ -206,6 +159,198 @@ impl IntegratedTerminal {
 
     pub fn parser(&self) -> Option<&Arc<Mutex<vt100::Parser>>> {
         self.parser.as_ref()
+    }
+}
+
+/// Hit-test geometry for VS Code multi-terminal controls (`[+ New]`, `[Alias]`, `[×]`, and sessions sidebar).
+#[derive(Debug, Default, Clone)]
+pub struct TerminalGeometry {
+    pub panel_area: Rect,
+    pub new_btn_rect: Rect,
+    pub rename_btn_rect: Rect,
+    pub kill_btn_rect: Rect,
+    pub list_area: Rect,
+    /// `(row_rect, close_btn_rect, session_index)`
+    pub session_hits: Vec<(Rect, Rect, usize)>,
+}
+
+/// VS Code-style multi-terminal manager with `+ New`, custom session aliases, per-session scrollback,
+/// and clickable right-hand session switcher.
+pub struct IntegratedTerminal {
+    pub visible: bool,
+    pub height: u16,
+    pub area: Rect,
+    pub sessions: Vec<TerminalSession>,
+    pub active: usize,
+    pub rename_input: Option<String>,
+    pub spawn_error: Option<String>,
+    pub geometry: TerminalGeometry,
+    dirty: Arc<AtomicBool>,
+}
+
+impl Default for IntegratedTerminal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IntegratedTerminal {
+    pub fn new() -> Self {
+        Self {
+            visible: false,
+            height: 13,
+            area: Rect::default(),
+            sessions: Vec::new(),
+            active: 0,
+            rename_input: None,
+            spawn_error: None,
+            geometry: TerminalGeometry::default(),
+            dirty: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn active_session(&self) -> Option<&TerminalSession> {
+        self.sessions.get(self.active)
+    }
+
+    pub fn active_session_mut(&mut self) -> Option<&mut TerminalSession> {
+        self.sessions.get_mut(self.active)
+    }
+
+    pub fn ensure_started(&mut self, cwd: &Path, rows: u16, cols: u16) -> Result<(), VCodeError> {
+        if !self.sessions.is_empty() {
+            return Ok(());
+        }
+        self.spawn_new_session(cwd, rows, cols, None)?;
+        Ok(())
+    }
+
+    pub fn spawn_new_session(
+        &mut self,
+        cwd: &Path,
+        rows: u16,
+        cols: u16,
+        alias: Option<String>,
+    ) -> Result<usize, VCodeError> {
+        let session = TerminalSession::spawn(cwd, rows, cols, alias, Arc::clone(&self.dirty))?;
+        self.sessions.push(session);
+        self.active = self.sessions.len() - 1;
+        self.spawn_error = None;
+        self.rename_input = None;
+        Ok(self.active)
+    }
+
+    /// Closes session at `idx`. Returns `true` if at least one session remains open.
+    pub fn close_session(&mut self, idx: usize) -> bool {
+        if idx >= self.sessions.len() {
+            return !self.sessions.is_empty();
+        }
+        self.sessions.remove(idx);
+        self.rename_input = None;
+        if self.sessions.is_empty() {
+            self.active = 0;
+            false
+        } else {
+            if self.active >= self.sessions.len() {
+                self.active = self.sessions.len() - 1;
+            }
+            true
+        }
+    }
+
+    pub fn select_session(&mut self, idx: usize) {
+        if idx < self.sessions.len() {
+            self.active = idx;
+            self.rename_input = None;
+        }
+    }
+
+    pub fn select_next_session(&mut self) {
+        if !self.sessions.is_empty() {
+            self.active = (self.active + 1) % self.sessions.len();
+            self.rename_input = None;
+        }
+    }
+
+    pub fn select_prev_session(&mut self) {
+        if !self.sessions.is_empty() {
+            self.active = if self.active == 0 {
+                self.sessions.len() - 1
+            } else {
+                self.active - 1
+            };
+            self.rename_input = None;
+        }
+    }
+
+    pub fn start_rename_active(&mut self) {
+        if let Some(sess) = self.active_session() {
+            self.rename_input = Some(sess.alias.clone());
+        }
+    }
+
+    pub fn cancel_rename(&mut self) {
+        self.rename_input = None;
+    }
+
+    pub fn confirm_rename(&mut self) -> Option<String> {
+        let raw = self.rename_input.take()?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(sess) = self.active_session_mut() {
+            sess.alias = trimmed.clone();
+            return Some(trimmed);
+        }
+        None
+    }
+
+    pub fn scroll_up(&mut self, lines: usize) {
+        if let Some(s) = self.active_session_mut() {
+            s.scroll_up(lines);
+        }
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        if let Some(s) = self.active_session_mut() {
+            s.scroll_down(lines);
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        if let Some(s) = self.active_session_mut() {
+            s.scroll_to_bottom();
+        }
+    }
+
+    pub fn send_key(&mut self, event: KeyEvent) {
+        if event.kind == KeyEventKind::Release {
+            return;
+        }
+        let bytes = encode_key_event(event);
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(s) = self.active_session_mut() {
+            s.scroll_to_bottom();
+            s.write_raw(&bytes);
+        }
+    }
+
+    pub fn write_str(&mut self, text: &str) {
+        if let Some(s) = self.active_session_mut() {
+            s.scroll_to_bottom();
+            s.write_raw(text.as_bytes());
+        }
     }
 }
 
@@ -264,9 +409,7 @@ fn encode_key_event(event: KeyEvent) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn scrollback_navigates_history_and_snaps_back_to_live() {
-        let mut term = IntegratedTerminal::new();
+    fn mock_session(alias: &str) -> TerminalSession {
         let parser = Arc::new(Mutex::new(vt100::Parser::new(10, 40, 500)));
         {
             let mut guard = parser.lock().expect("lock");
@@ -274,14 +417,53 @@ mod tests {
                 guard.process(format!("line {i}\r\n").as_bytes());
             }
         }
-        term.parser = Some(parser);
+        TerminalSession {
+            alias: alias.to_string(),
+            scrollback_offset: 0,
+            parser: Some(parser),
+            writer: None,
+            master: None,
+            last_size: (10, 40),
+        }
+    }
 
-        assert_eq!(term.scrollback_offset, 0);
+    #[test]
+    fn scrollback_navigates_history_and_snaps_back_to_live() {
+        let mut term = IntegratedTerminal::new();
+        term.sessions.push(mock_session("zsh"));
+
+        assert_eq!(term.active_session().unwrap().scrollback_offset, 0);
         term.scroll_up(15);
-        assert_eq!(term.scrollback_offset, 15);
+        assert_eq!(term.active_session().unwrap().scrollback_offset, 15);
         term.scroll_down(5);
-        assert_eq!(term.scrollback_offset, 10);
+        assert_eq!(term.active_session().unwrap().scrollback_offset, 10);
         term.scroll_to_bottom();
-        assert_eq!(term.scrollback_offset, 0);
+        assert_eq!(term.active_session().unwrap().scrollback_offset, 0);
+    }
+
+    #[test]
+    fn multi_terminal_switches_renames_aliases_and_closes_cleanly() {
+        let mut term = IntegratedTerminal::new();
+        term.sessions.push(mock_session("zsh"));
+        term.sessions.push(mock_session("zsh"));
+        term.active = 1;
+
+        term.start_rename_active();
+        term.rename_input = Some("anvil-node".to_string());
+        assert_eq!(term.confirm_rename().as_deref(), Some("anvil-node"));
+        assert_eq!(term.active_session().unwrap().alias, "anvil-node");
+
+        term.select_prev_session();
+        assert_eq!(term.active, 0);
+        assert_eq!(term.active_session().unwrap().alias, "zsh");
+
+        // Closing session 0 leaves session 1 ("anvil-node") active at index 0.
+        assert!(term.close_session(0));
+        assert_eq!(term.sessions.len(), 1);
+        assert_eq!(term.active_session().unwrap().alias, "anvil-node");
+
+        // Closing last session returns false.
+        assert!(!term.close_session(0));
+        assert!(term.sessions.is_empty());
     }
 }
