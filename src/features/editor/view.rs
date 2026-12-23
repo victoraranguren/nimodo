@@ -87,18 +87,19 @@ pub fn render_editor(
 
     if let Some(sec_rect) = secondary_area {
         editor.geometry.secondary_area = sec_rect;
-        render_secondary_split_pane(frame, sec_rect, editor, theme);
+        render_secondary_split_pane(frame, sec_rect, editor, media, theme);
     }
 
     // Core Media Viewer tab: render images, SVG, animated GIFs, or video frames right in the pane.
     if let Some(active_doc) = editor.active_doc()
         && active_doc.media_preview
-        && let Some(path) = active_doc.path.as_deref()
-        && let Some(entry) = media.get(path)
+        && let Some(path) = active_doc.path.clone()
     {
         let file_name = active_doc.title.clone();
-        media.geometry = render_media_viewer(frame, primary_area, entry, &file_name, theme);
-        return None;
+        if let Some(entry) = media.get_mut(&path) {
+            media.geometry = render_media_viewer(frame, primary_area, entry, &file_name, theme);
+            return None;
+        }
     }
 
     let cursor_pos = render_code_canvas(
@@ -128,6 +129,7 @@ fn render_secondary_split_pane(
     frame: &mut Frame,
     area: Rect,
     editor: &mut EditorState,
+    media: &mut MediaViewerState,
     theme: &Theme,
 ) {
     let sec_idx = editor
@@ -148,6 +150,15 @@ fn render_secondary_split_pane(
         .style(Style::default().bg(theme.bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+
+    if doc.media_preview
+        && let Some(path) = doc.path.clone()
+        && let Some(entry) = media.get_mut(&path)
+    {
+        let file_name = doc.title.clone();
+        let _ = render_media_viewer(frame, inner, entry, &file_name, theme);
+        return;
+    }
 
     let visible_h = inner.height as usize;
     if visible_h == 0 || inner.width < 6 {

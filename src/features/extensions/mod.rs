@@ -254,6 +254,11 @@ impl ExtensionsState {
         let Some(ext) = self.selected_extension().cloned() else {
             return;
         };
+        if ext.id == "nimodo.media-viewer" {
+            self.status_line =
+                "nimodo Media Viewer is built into the core editor and always active ✓".to_string();
+            return;
+        }
         self.loading = true;
         self.status_line = format!("Installing {} ({})...", ext.display_name, ext.id);
 
@@ -290,6 +295,12 @@ impl ExtensionsState {
 
     pub fn uninstall_selected(&mut self) -> Option<String> {
         let ext = self.selected_extension()?.clone();
+        if ext.id == "nimodo.media-viewer" {
+            self.status_line =
+                "nimodo Media Viewer is a built-in core extension and cannot be uninstalled"
+                    .to_string();
+            return None;
+        }
         let target = UserConfig::extensions_dir().join(&ext.id);
         if target.exists() {
             let _ = fs::remove_dir_all(&target);

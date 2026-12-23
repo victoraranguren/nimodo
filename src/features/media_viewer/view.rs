@@ -15,7 +15,7 @@ use crate::features::media_viewer::{
 pub fn render_media_viewer(
     frame: &mut Frame,
     area: Rect,
-    entry: &MediaEntry,
+    entry: &mut MediaEntry,
     file_name: &str,
     theme: &Theme,
 ) -> MediaToolbarGeometry {
@@ -40,7 +40,8 @@ pub fn render_media_viewer(
 
     render_toolbar(frame, toolbar_area, entry, file_name, theme, &mut geom);
 
-    let Ok(guard) = entry.state.lock() else {
+    let state_arc = std::sync::Arc::clone(&entry.state);
+    let Ok(guard) = state_arc.lock() else {
         return geom;
     };
 
@@ -74,8 +75,16 @@ pub fn render_media_viewer(
             }
         }
         MediaLoadState::Ready { frames, meta } => {
-            if let Some(active_frame) = frames.get(entry.current_frame.min(frames.len() - 1)) {
-                render_halfblock_canvas(frame, canvas_area, &active_frame.image, entry, theme);
+            let frame_idx = entry.current_frame.min(frames.len().saturating_sub(1));
+            if let Some(active_frame) = frames.get(frame_idx) {
+                render_halfblock_canvas(
+                    frame,
+                    canvas_area,
+                    &active_frame.image,
+                    frame_idx,
+                    entry,
+                    theme,
+                );
             }
             if entry.show_info {
                 render_metadata_footer(frame, footer_area, entry, meta, frames.len(), theme);
@@ -152,7 +161,7 @@ fn render_toolbar(
     };
 
     let mut btns: Vec<(&str, String, Color, Color)> = Vec::new();
-    if entry.kind.is_animated_capable() {
+    if entry.kind.is_animated_capable() || entry.frame_count() > 1 {
         let play_txt = if entry.playing {
             " ⏸ Pause "
         } else {
@@ -247,7 +256,8 @@ fn render_halfblock_canvas(
     frame: &mut Frame,
     area: Rect,
     img: &RgbaImage,
-    entry: &MediaEntry,
+    frame_idx: usize,
+    entry: &mut MediaEntry,
     theme: &Theme,
 ) {
     if area.width == 0 || area.height == 0 {
@@ -269,8 +279,20 @@ fn render_halfblock_canvas(
         Some(pct) => fit_scale * (f32::from(pct) / 100.0),
     };
 
-    let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
-    let dst_h = ((src_h as f32 * scale).round() as u32).max(2);
+    let dst_w = ((src_w as f32 * scale).round() as u32).clamp(1, 1024);
+    let dst_h = ((src_h as f32 * scale).round() as u32).clamp(2, 1024);
+
+    // Use cached Triangle-filtered downsampling so images/SVGs render crisply without jagged aliasing.
+    let cache_valid = entry
+        .cached_scaled
+        .as_ref()
+        .is_some_and(|(fi, cw, ch, _)| *fi == frame_idx && *cw == dst_w && *ch == dst_h);
+    if !cache_valid {
+        let resized =
+            image::imageops::resize(img, dst_w, dst_h, image::imageops::FilterType::Triangle);
+        entry.cached_scaled = Some((frame_idx, dst_w, dst_h, resized));
+    }
+    let scaled_img = entry.cached_scaled.as_ref().map_or(img, |(_, _, _, im)| im);
 
     let bg_rgb = color_to_rgb(theme.bg, (30, 34, 42));
     let mut lines: Vec<Line> = Vec::with_capacity(area.height as usize);
@@ -302,11 +324,9 @@ fn render_halfblock_canvas(
             } else {
                 let top_c = if top_in {
                     sample_pixel(
-                        img,
+                        scaled_img,
                         (px - offset_x) as u32,
                         (py_top - offset_y) as u32,
-                        dst_w,
-                        dst_h,
                         entry.checkerboard,
                         bg_rgb,
                     )
@@ -315,11 +335,9 @@ fn render_halfblock_canvas(
                 };
                 let bot_c = if bot_in {
                     sample_pixel(
-                        img,
+                        scaled_img,
                         (px - offset_x) as u32,
                         (py_bot - offset_y) as u32,
-                        dst_w,
-                        dst_h,
                         entry.checkerboard,
                         bg_rgb,
                     )
@@ -360,17 +378,11 @@ fn sample_pixel(
     img: &RgbaImage,
     dx: u32,
     dy: u32,
-    dst_w: u32,
-    dst_h: u32,
     checkerboard: bool,
     bg_rgb: (u8, u8, u8),
 ) -> (u8, u8, u8) {
-    let (src_w, src_h) = img.dimensions();
-    let sx =
-        ((u64::from(dx) * u64::from(src_w)) / u64::from(dst_w)).min(u64::from(src_w - 1)) as u32;
-    let sy =
-        ((u64::from(dy) * u64::from(src_h)) / u64::from(dst_h)).min(u64::from(src_h - 1)) as u32;
-    let p = img.get_pixel(sx, sy).0;
+    let (w, h) = img.dimensions();
+    let p = img.get_pixel(dx.min(w - 1), dy.min(h - 1)).0;
     let a = u16::from(p[3]);
     if a == 255 {
         return (p[0], p[1], p[2]);

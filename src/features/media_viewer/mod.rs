@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use image::AnimationDecoder;
 use image::RgbaImage;
 use image::codecs::gif::GifDecoder;
+use image::codecs::webp::WebPDecoder;
 use ratatui::layout::Rect;
 
-use crate::shared::path::binary_exists;
+use crate::shared::path::find_binary;
 
 const MAX_VIDEO_FRAMES: usize = 90;
 const VIDEO_PREVIEW_FPS: f32 = 10.0;
@@ -48,10 +49,13 @@ impl MediaKind {
 pub fn detect_media_kind(path: &Path) -> Option<MediaKind> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "ico" => Some(MediaKind::Image),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "ico" | "avif" | "tiff" | "tif" | "tga"
+        | "heic" | "heif" => Some(MediaKind::Image),
         "svg" => Some(MediaKind::Svg),
         "gif" => Some(MediaKind::Gif),
-        "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "ogv" => Some(MediaKind::Video),
+        "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "ogv" | "flv" | "wmv" | "mpeg" | "mpg" => {
+            Some(MediaKind::Video)
+        }
         _ => None,
     }
 }
@@ -109,6 +113,8 @@ pub struct MediaEntry {
     pub pan_y: i32,
     pub checkerboard: bool,
     pub show_info: bool,
+    /// Cached anti-aliased resized frame `(frame_index, dst_w, dst_h, image)` for crisp half-block rendering.
+    pub cached_scaled: Option<(usize, u32, u32, RgbaImage)>,
 }
 
 impl MediaEntry {
@@ -117,13 +123,14 @@ impl MediaEntry {
             kind,
             state: Arc::new(Mutex::new(MediaLoadState::Loading)),
             current_frame: 0,
-            playing: kind.is_animated_capable(),
+            playing: true,
             last_frame_tick: Instant::now(),
             zoom_percent: None,
             pan_x: 0,
             pan_y: 0,
             checkerboard: matches!(kind, MediaKind::Image | MediaKind::Svg | MediaKind::Gif),
             show_info: true,
+            cached_scaled: None,
         }
     }
 
@@ -257,6 +264,7 @@ impl MediaViewerState {
         self.entries.remove(&canonical);
     }
 
+    #[cfg(test)]
     pub fn get(&self, path: &Path) -> Option<&MediaEntry> {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         self.entries.get(&canonical)
@@ -326,9 +334,76 @@ fn load_raster_image(path: &Path, file_size_bytes: u64, format_label: String) ->
         Ok(b) => b,
         Err(e) => return MediaLoadState::Error(format!("Cannot read image: {e}")),
     };
+
+    // Animated WebP support (multi-frame WebP plays seamlessly just like GIF).
+    if format_label == "WEBP"
+        && let Ok(decoder) = WebPDecoder::new(Cursor::new(&bytes))
+        && decoder.has_animation()
+    {
+        let mut frames = Vec::new();
+        let mut orig_width = 0u32;
+        let mut orig_height = 0u32;
+        let mut total_ms = 0u64;
+        for frame_res in decoder.into_frames().take(180) {
+            let Ok(frame) = frame_res else {
+                break;
+            };
+            let (num, den) = frame.delay().numer_denom_ms();
+            let delay_ms = num.checked_div(den).map_or(100, |v| v.clamp(20, 2000));
+            total_ms += u64::from(delay_ms);
+            let rgba = frame.into_buffer();
+            if orig_width == 0 {
+                let (w, h) = rgba.dimensions();
+                orig_width = w;
+                orig_height = h;
+            }
+            frames.push(MediaFrame {
+                image: downscale_if_huge(rgba),
+                delay_ms,
+            });
+        }
+        if frames.len() > 1 {
+            let frame_count = frames.len();
+            let duration_secs = Some(total_ms as f32 / 1000.0);
+            return MediaLoadState::Ready {
+                frames,
+                meta: MediaMetadata {
+                    format_label: "WEBP (Animated)".to_string(),
+                    orig_width,
+                    orig_height,
+                    file_size_bytes,
+                    frame_count,
+                    duration_secs,
+                    fps: duration_secs
+                        .filter(|&d| d > 0.0)
+                        .map(|d| frame_count as f32 / d),
+                    codec: None,
+                },
+            };
+        }
+    }
+
     let decoded = match image::load_from_memory(&bytes) {
         Ok(img) => img.to_rgba8(),
-        Err(e) => return MediaLoadState::Error(format!("Failed to decode {format_label}: {e}")),
+        Err(native_err) => {
+            // Fallback via ImageMagick (`magick`) for AVIF, HEIC, TIFF, TGA, etc.
+            if let Some(magick_bin) = find_binary("magick")
+                && let Ok(out) = Command::new(magick_bin)
+                    .arg(path)
+                    .args(["-resize", "1280x1280>", "png:-"])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                && out.status.success()
+                && let Ok(img) = image::load_from_memory(&out.stdout)
+            {
+                img.to_rgba8()
+            } else {
+                return MediaLoadState::Error(format!(
+                    "Failed to decode {format_label}: {native_err}"
+                ));
+            }
+        }
     };
     let (orig_width, orig_height) = decoded.dimensions();
     let img = downscale_if_huge(decoded);
@@ -370,11 +445,7 @@ fn load_gif(path: &Path, file_size_bytes: u64) -> MediaLoadState {
             break;
         };
         let (num, den) = frame.delay().numer_denom_ms();
-        let delay_ms = if den == 0 {
-            100
-        } else {
-            (num / den).clamp(20, 2000)
-        };
+        let delay_ms = num.checked_div(den).map_or(100, |v| v.clamp(20, 2000));
         total_ms += u64::from(delay_ms);
         let rgba = frame.into_buffer();
         if orig_width == 0 {
@@ -418,8 +489,8 @@ fn load_gif(path: &Path, file_size_bytes: u64) -> MediaLoadState {
 
 fn load_svg(path: &Path, file_size_bytes: u64) -> MediaLoadState {
     // 1. Prefer `rsvg-convert` (fast librsvg rasterizer with full CSS/gradient/viewBox support).
-    let png_bytes = if binary_exists("rsvg-convert") {
-        Command::new("rsvg-convert")
+    let png_bytes = find_binary("rsvg-convert").and_then(|bin| {
+        Command::new(bin)
             .args(["-w", "640", "--keep-aspect-ratio", "-f", "png"])
             .arg(path)
             .stdin(Stdio::null())
@@ -428,16 +499,12 @@ fn load_svg(path: &Path, file_size_bytes: u64) -> MediaLoadState {
             .ok()
             .filter(|o| o.status.success() && !o.stdout.is_empty())
             .map(|o| o.stdout)
-    } else {
-        None
-    };
+    });
 
     // 2. Fallback to ImageMagick (`magick`).
     let png_bytes = png_bytes.or_else(|| {
-        if !binary_exists("magick") {
-            return None;
-        }
-        Command::new("magick")
+        let bin = find_binary("magick")?;
+        Command::new(bin)
             .args(["-background", "none", "-density", "180"])
             .arg(path)
             .args(["-resize", "640x640>", "png:-"])
@@ -480,16 +547,16 @@ fn load_svg(path: &Path, file_size_bytes: u64) -> MediaLoadState {
 }
 
 fn load_video(path: &Path, file_size_bytes: u64, format_label: String) -> MediaLoadState {
-    if !binary_exists("ffmpeg") {
+    let Some(ffmpeg_bin) = find_binary("ffmpeg") else {
         return MediaLoadState::Error(
             "Video preview requires `ffmpeg` in PATH (install via brew/apt/pacman).".to_string(),
         );
-    }
+    };
 
     let (mut orig_w, mut orig_h, duration_secs, fps, codec) = probe_video_metadata(path);
 
     let filter = format!("fps={VIDEO_PREVIEW_FPS},scale=320:-2:flags=bilinear");
-    let output = match Command::new("ffmpeg")
+    let output = match Command::new(ffmpeg_bin)
         .args(["-v", "error", "-i"])
         .arg(path)
         .args([
@@ -560,10 +627,10 @@ fn load_video(path: &Path, file_size_bytes: u64, format_label: String) -> MediaL
 }
 
 fn probe_video_metadata(path: &Path) -> (u32, u32, Option<f32>, Option<f32>, Option<String>) {
-    if !binary_exists("ffprobe") {
+    let Some(ffprobe_bin) = find_binary("ffprobe") else {
         return (0, 0, None, None, None);
-    }
-    let Ok(out) = Command::new("ffprobe")
+    };
+    let Ok(out) = Command::new(ffprobe_bin)
         .args([
             "-v",
             "error",
@@ -740,7 +807,7 @@ mod tests {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#191D2E"/><rect x="16" y="16" width="32" height="32" fill="#FFFFFF"/></svg>"##,
         )
         .expect("write svg");
-        if binary_exists("rsvg-convert") || binary_exists("magick") {
+        if find_binary("rsvg-convert").is_some() || find_binary("magick").is_some() {
             match load_media_sync(&svg_path, MediaKind::Svg) {
                 MediaLoadState::Ready { frames, meta } => {
                     assert_eq!(frames.len(), 1);
@@ -752,9 +819,9 @@ mod tests {
         }
 
         // 4. Test real MP4 video decoding when `ffmpeg` is available on PATH.
-        if binary_exists("ffmpeg") {
+        if let Some(ffmpeg_bin) = find_binary("ffmpeg") {
             let mp4_path = dir.join("clip.mp4");
-            let status = Command::new("ffmpeg")
+            let status = Command::new(ffmpeg_bin)
                 .args([
                     "-y",
                     "-f",

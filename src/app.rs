@@ -232,6 +232,13 @@ impl App {
         {
             dirty = true;
         }
+        if self.editor.split_open
+            && let Some(sec_doc) = self.editor.docs.get(self.editor.secondary_active)
+            && sec_doc.media_preview
+            && self.media.tick_active(sec_doc.path.as_deref())
+        {
+            dirty = true;
+        }
 
         if self.lsp.take_dirty() {
             dirty = true;
@@ -2837,7 +2844,7 @@ impl App {
         match key.code {
             KeyCode::Char(' ') => {
                 if let Some(entry) = self.media.get_mut(path)
-                    && entry.kind.is_animated_capable()
+                    && (entry.kind.is_animated_capable() || entry.frame_count() > 1)
                 {
                     entry.toggle_play();
                 }
@@ -2895,16 +2902,14 @@ impl App {
                     entry.show_info = !entry.show_info;
                 }
             }
-            KeyCode::Char('e' | 'E') => {
-                if detect_media_kind(path) == Some(MediaKind::Svg) {
-                    if let Some(doc) = self.editor.active_doc_mut() {
-                        doc.media_preview = false;
-                    }
-                    self.status.notify(
-                        "Editing SVG XML source (Alt+V to return to visual preview)",
-                        ToastKind::Info,
-                    );
+            KeyCode::Char('e' | 'E') if detect_media_kind(path) == Some(MediaKind::Svg) => {
+                if let Some(doc) = self.editor.active_doc_mut() {
+                    doc.media_preview = false;
                 }
+                self.status.notify(
+                    "Editing SVG XML source (Alt+V to return to visual preview)",
+                    ToastKind::Info,
+                );
             }
             _ => {}
         }

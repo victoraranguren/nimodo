@@ -47,6 +47,8 @@ pub enum IconTint {
     Web,
     Shell,
     Git,
+    Media,
+    Video,
     Folder,
     Default,
 }
@@ -67,6 +69,8 @@ impl IconTint {
             Self::Web => Color::Rgb(255, 158, 100),
             Self::Shell => Color::Rgb(158, 206, 106),
             Self::Git => Color::Rgb(247, 118, 142),
+            Self::Media => Color::Rgb(187, 154, 247),
+            Self::Video => Color::Rgb(247, 118, 142),
             Self::Folder => Color::Rgb(122, 162, 247),
             Self::Default => Color::Rgb(169, 177, 214),
         }
@@ -137,6 +141,12 @@ pub fn file_icon(path: &Path, mode: IconMode) -> (&'static str, IconTint) {
         "sql" | "prisma" => (pick(mode, "\u{e706}", "▤", "d"), IconTint::Go),
         "lua" => (pick(mode, "\u{e620}", "☾", "l"), IconTint::TypeScript),
         "c" | "h" | "cpp" | "hpp" => (pick(mode, "\u{e61e}", "◈", "C"), IconTint::TypeScript),
+        "svg" => (pick(mode, "\u{f0721}", "◈", "S"), IconTint::Web),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "avif" | "tiff" | "tif"
+        | "tga" | "heic" | "heif" => (pick(mode, "\u{f1c5}", "▣", "I"), IconTint::Media),
+        "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "ogv" | "flv" | "wmv" | "mpeg" | "mpg" => {
+            (pick(mode, "\u{f03d}", "▶", "V"), IconTint::Video)
+        }
         _ => (pick(mode, "\u{f15b}", "▪", "·"), IconTint::Default),
     }
 }

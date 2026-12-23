@@ -9,6 +9,7 @@ use std::thread;
 use fancy_regex::RegexBuilder;
 use ignore::WalkBuilder;
 
+use crate::features::media_viewer::{MediaKind, detect_media_kind, format_file_size};
 use crate::shared::fuzzy::{FuzzyMatch, fuzzy_match};
 
 const MAX_INDEXED_FILES: usize = 8000;
@@ -285,8 +286,24 @@ impl QuickOpenState {
         let (path, focus_line) = self.selected_target()?;
         let cached_matches = self.preview_cache.as_ref().is_some_and(|(p, _)| *p == path);
         if !cached_matches {
-            let content = fs::read_to_string(&path)
-                .unwrap_or_else(|_| "<binary or unreadable file>".to_string());
+            let content = match detect_media_kind(&path) {
+                Some(kind) if kind != MediaKind::Svg => {
+                    let size = fs::metadata(&path)
+                        .map(|m| format_file_size(m.len()))
+                        .unwrap_or_else(|_| "unknown size".to_string());
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("MEDIA")
+                        .to_ascii_uppercase();
+                    format!(
+                        "// nimodo Built-in Media Viewer ({})\n// Format: {ext} · Size: {size}\n// Press Enter to open visual preview in an editor tab.\n// Controls: Space (play/pause), Left/Right (step), +/- (zoom), 0 (fit), G (grid)",
+                        kind.label()
+                    )
+                }
+                _ => fs::read_to_string(&path)
+                    .unwrap_or_else(|_| "<binary or unreadable file>".to_string()),
+            };
             let truncated: String = content.lines().take(300).collect::<Vec<_>>().join("\n");
             self.preview_cache = Some((path.clone(), truncated));
         }
