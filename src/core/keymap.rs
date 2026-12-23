@@ -57,6 +57,26 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
         category: "Extensions",
     },
     ShortcutEntry {
+        keys: "Ctrl+Shift+G",
+        label: "GitLens Source Control & Diff Viewer",
+        category: "Git",
+    },
+    ShortcutEntry {
+        keys: "Alt+D",
+        label: "Git Diff Current File",
+        category: "Git",
+    },
+    ShortcutEntry {
+        keys: "Alt+] / Alt+[",
+        label: "Next / Previous Git Change Hunk",
+        category: "Git",
+    },
+    ShortcutEntry {
+        keys: "Alt+T",
+        label: "Select Color Theme (Live Preview)",
+        category: "Theme",
+    },
+    ShortcutEntry {
         keys: "Alt+B",
         label: "Toggle Standard / Blockchain Mode",
         category: "Web3",
@@ -198,6 +218,7 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('p') | KeyCode::Char('P') => return Some(Action::OpenCommandPalette),
             KeyCode::Char('f') | KeyCode::Char('F') => return Some(Action::OpenGlobalSearch),
             KeyCode::Char('e') | KeyCode::Char('E') => return Some(Action::FocusExplorer),
+            KeyCode::Char('g') | KeyCode::Char('G') => return Some(Action::OpenGitDiff),
             KeyCode::Char('x') | KeyCode::Char('X') => return Some(Action::OpenExtensions),
             KeyCode::Char('m') | KeyCode::Char('M') => return Some(Action::ToggleProblems),
             KeyCode::Char('b') | KeyCode::Char('B') => return Some(Action::OpenBlockchainPanel),
@@ -220,6 +241,7 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('P') => return Some(Action::OpenCommandPalette),
             KeyCode::Char('F') => return Some(Action::OpenGlobalSearch),
             KeyCode::Char('E') => return Some(Action::FocusExplorer),
+            KeyCode::Char('G') => return Some(Action::OpenGitDiff),
             KeyCode::Char('X') => return Some(Action::OpenExtensions),
             KeyCode::Char('M') => return Some(Action::ToggleProblems),
             KeyCode::Char('B') => return Some(Action::OpenBlockchainPanel),
@@ -275,7 +297,10 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('h') | KeyCode::Char('H') => return Some(Action::ShowHover),
             KeyCode::Char('z') | KeyCode::Char('Z') => return Some(Action::ToggleWordWrap),
             KeyCode::Char('b') | KeyCode::Char('B') => return Some(Action::ToggleBlockchainMode),
-            KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::NextTheme),
+            KeyCode::Char('d') | KeyCode::Char('D') => return Some(Action::OpenFileGitDiff),
+            KeyCode::Char(']') => return Some(Action::NextGitHunk),
+            KeyCode::Char('[') => return Some(Action::PrevGitHunk),
+            KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::OpenThemePicker),
             KeyCode::Char('p') | KeyCode::Char('P') => return Some(Action::OpenCommandPalette),
             _ => {}
         }
@@ -298,6 +323,14 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Tab => return Some(Action::Indent),
             KeyCode::BackTab => return Some(Action::Outdent),
             KeyCode::Char(c) => return Some(Action::InsertChar(c)),
+            _ => {}
+        }
+    }
+
+    if alt && !ctrl {
+        match event.code {
+            KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::OpenThemePicker),
+            KeyCode::Char('d') | KeyCode::Char('D') => return Some(Action::OpenFileGitDiff),
             _ => {}
         }
     }
@@ -332,6 +365,8 @@ pub fn map_global_shortcut(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('F') => return Some(Action::OpenGlobalSearch),
             KeyCode::Char('x') if shift => return Some(Action::OpenExtensions),
             KeyCode::Char('X') => return Some(Action::OpenExtensions),
+            KeyCode::Char('g') if shift => return Some(Action::OpenGitDiff),
+            KeyCode::Char('G') => return Some(Action::OpenGitDiff),
             KeyCode::Char('m') if shift => return Some(Action::ToggleProblems),
             KeyCode::Char('M') => return Some(Action::ToggleProblems),
             KeyCode::Char('b') if shift => return Some(Action::OpenBlockchainPanel),
@@ -342,6 +377,14 @@ pub fn map_global_shortcut(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('s') if shift => return Some(Action::SaveAll),
             KeyCode::Char('S') => return Some(Action::SaveAll),
             KeyCode::Char('s') => return Some(Action::Save),
+            _ => {}
+        }
+    }
+
+    if alt && !ctrl {
+        match event.code {
+            KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::OpenThemePicker),
+            KeyCode::Char('d') | KeyCode::Char('D') => return Some(Action::OpenFileGitDiff),
             _ => {}
         }
     }

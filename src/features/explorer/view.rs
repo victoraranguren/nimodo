@@ -10,8 +10,8 @@ use crate::features::git::{GitFileStatus, GitState};
 use crate::shared::icons::{
     IconMode, IconTint, activity_blockchain_icon, activity_explorer_icon, activity_extensions_icon,
     activity_help_icon, activity_palette_icon, activity_problems_icon, activity_quit_icon,
-    activity_search_icon, activity_terminal_icon, activity_theme_icon, chevron_icon, dir_icon,
-    file_icon,
+    activity_search_icon, activity_terminal_icon, activity_theme_icon, branch_icon, chevron_icon,
+    dir_icon, file_icon,
 };
 
 pub const ACTIVITY_BAR_WIDTH: u16 = 4;
@@ -22,10 +22,13 @@ pub fn render_activity_bar(
     frame: &mut Frame,
     area: Rect,
     explorer: &mut ExplorerState,
+    git_open: bool,
+    git_changes: usize,
     terminal_open: bool,
     problems_open: bool,
     extensions_open: bool,
     blockchain_active: bool,
+    theme_picker_open: bool,
     theme: &Theme,
     icon_mode: IconMode,
 ) {
@@ -44,6 +47,7 @@ pub fn render_activity_bar(
             explorer.visible,
         ),
         (ActivityIcon::Search, activity_search_icon(icon_mode), false),
+        (ActivityIcon::Git, branch_icon(icon_mode), git_open),
         (
             ActivityIcon::Extensions,
             activity_extensions_icon(icon_mode),
@@ -69,7 +73,11 @@ pub fn render_activity_bar(
             activity_terminal_icon(icon_mode),
             terminal_open,
         ),
-        (ActivityIcon::Theme, activity_theme_icon(icon_mode), false),
+        (
+            ActivityIcon::Theme,
+            activity_theme_icon(icon_mode),
+            theme_picker_open,
+        ),
         (ActivityIcon::Help, activity_help_icon(icon_mode), false),
     ];
 
@@ -83,7 +91,13 @@ pub fn render_activity_bar(
         explorer.geometry.activity_hits.push((rect, kind));
 
         let indicator = if active { "▎" } else { " " };
-        let fg = if active { theme.accent } else { theme.fg_dim };
+        let fg = if active {
+            theme.accent
+        } else if kind == ActivityIcon::Git && git_changes > 0 {
+            theme.git_modified
+        } else {
+            theme.fg_dim
+        };
         let line = Line::from(vec![
             Span::styled(indicator, Style::default().fg(theme.accent)),
             Span::styled(

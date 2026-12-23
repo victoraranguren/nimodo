@@ -15,7 +15,9 @@ use crate::shared::icons::{IconMode, branch_icon};
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StatusBarGeometry {
     pub mode_rect: Rect,
+    pub git_rect: Rect,
     pub problems_rect: Rect,
+    pub theme_rect: Rect,
 }
 
 /// Renders a sleek hybrid Lualine + VS Code bottom status bar with clickable mode & diagnostics pills.
@@ -55,7 +57,7 @@ pub fn render_status_bar(
             .add_modifier(Modifier::BOLD),
     ));
 
-    // Git branch + changed files pill.
+    // Git branch + changed files pill (clickable -> opens GitLens & Diff Viewer!).
     if let Some(branch) = &git.branch {
         let icon = branch_icon(icon_mode);
         let changed = git.changed_count();
@@ -64,7 +66,9 @@ pub fn render_status_bar(
         } else {
             format!(" {icon} {branch} ")
         };
-        left_len += git_txt.chars().count();
+        let git_w = git_txt.chars().count() as u16;
+        geom.git_rect = Rect::new(area.x + left_len as u16, area.y, git_w, 1);
+        left_len += git_w as usize;
         left_spans.push(Span::styled(
             git_txt,
             Style::default().fg(theme.fg).bg(theme.bg_status_secondary),
@@ -182,8 +186,12 @@ pub fn render_status_bar(
         ));
     }
 
-    let theme_pill = format!(" {} ", theme.display_name);
-    right_len += theme_pill.chars().count();
+    let theme_pill = format!(" {} ▾ ", theme.display_name);
+    let theme_w = theme_pill.chars().count() as u16;
+    right_len += theme_w as usize;
+    if area.width >= theme_w {
+        geom.theme_rect = Rect::new(area.x + area.width - theme_w, area.y, theme_w, 1);
+    }
     right_spans.push(Span::styled(
         theme_pill,
         Style::default()

@@ -13,7 +13,7 @@ use crate::features::diagnostics::{Diagnostic, Severity};
 use crate::features::editor::buffer::Position;
 use crate::features::editor::highlight::StyledSegment;
 use crate::features::editor::{EditorState, TabHit, WelcomeAction};
-use crate::features::git::GitLineDiff;
+use crate::features::git::{GitBlameInfo, GitLineDiff};
 use crate::shared::icons::{
     IconMode, IconTint, activity_palette_icon, activity_terminal_icon, default_file_icon,
     file_icon, search_icon,
@@ -29,6 +29,7 @@ pub fn render_editor(
     workspace_root: &Path,
     file_diags: &[&Diagnostic],
     web3_lenses: &[InlineWeb3Lens],
+    cursor_blame: Option<&GitBlameInfo>,
     error_lens: bool,
     theme: &Theme,
     focused: bool,
@@ -67,6 +68,7 @@ pub fn render_editor(
         editor,
         file_diags,
         web3_lenses,
+        cursor_blame,
         error_lens,
         theme,
         focused,
@@ -245,6 +247,7 @@ fn render_code_canvas(
     editor: &mut EditorState,
     file_diags: &[&Diagnostic],
     web3_lenses: &[InlineWeb3Lens],
+    cursor_blame: Option<&GitBlameInfo>,
     error_lens: bool,
     theme: &Theme,
     focused: bool,
@@ -528,6 +531,21 @@ fn render_code_canvas(
                     } else {
                         theme.accent_secondary
                     })
+                    .bg(line_bg)
+                    .add_modifier(Modifier::ITALIC),
+            ));
+        } else if is_cursor_line
+            && let Some(blame) = cursor_blame
+            && drawn_cols + 5 < code_width
+        {
+            let avail = code_width.saturating_sub(drawn_cols + 3);
+            let raw_msg = format!("   {}", blame.inline_lens(icon_mode));
+            let clipped: String = raw_msg.chars().take(avail).collect();
+            drawn_cols += clipped.chars().count();
+            spans.push(Span::styled(
+                clipped,
+                Style::default()
+                    .fg(theme.fg_dim)
                     .bg(line_bg)
                     .add_modifier(Modifier::ITALIC),
             ));

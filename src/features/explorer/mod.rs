@@ -35,6 +35,7 @@ pub struct ExplorerPrompt {
 pub enum ActivityIcon {
     Explorer,
     Search,
+    Git,
     Extensions,
     Problems,
     Blockchain,

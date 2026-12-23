@@ -1,9 +1,45 @@
 pub mod view;
 
+use std::path::PathBuf;
+
+use ratatui::layout::Rect;
+
 use crate::core::actions::Action;
 use crate::core::theme::ThemeId;
 use crate::features::extensions::InstalledThemeEntry;
 use crate::shared::fuzzy::{FuzzyMatch, fuzzy_match};
+
+#[derive(Debug, Clone)]
+pub enum ThemePickerChoice {
+    Builtin(ThemeId),
+    Custom {
+        label: String,
+        extension_id: String,
+        path: PathBuf,
+    },
+}
+
+impl ThemePickerChoice {
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Builtin(id) => id.name(),
+            Self::Custom { label, .. } => label.as_str(),
+        }
+    }
+
+    pub fn source_badge(&self) -> String {
+        match self {
+            Self::Builtin(_) => "Built-in".to_string(),
+            Self::Custom { extension_id, .. } => format!("Open VSX · {extension_id}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FilteredThemeChoice {
+    pub choice: ThemePickerChoice,
+    pub fuzzy: FuzzyMatch,
+}
 
 #[derive(Debug, Clone)]
 pub struct PaletteCommand {
@@ -22,12 +58,14 @@ pub struct FilteredCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKind {
     CommandPalette,
+    ThemePicker,
     GoToLine,
     ShortcutsHelp,
     QuitConfirm,
 }
 
-/// VS Code Command Palette (`Ctrl+Shift+P` / `F1`), Go to Line (`Ctrl+G`), Help (`F2`), & Quit Confirm.
+/// VS Code Command Palette (`Ctrl+Shift+P` / `F1`), Theme Selector (`Alt+T`), Go to Line (`Ctrl+G`),
+/// Help (`F2`), & Quit Confirm.
 pub struct CommandPaletteState {
     pub open: Option<OverlayKind>,
     pub query: String,
@@ -36,6 +74,11 @@ pub struct CommandPaletteState {
     base_commands: Vec<PaletteCommand>,
     custom_theme_commands: Vec<PaletteCommand>,
     pub filtered: Vec<FilteredCommand>,
+    pub theme_choices: Vec<ThemePickerChoice>,
+    pub filtered_themes: Vec<FilteredThemeChoice>,
+    pub active_theme_name: String,
+    pub modal_area: Rect,
+    pub list_area: Rect,
     pub unsaved_files: Vec<String>,
 }
 
@@ -63,6 +106,36 @@ impl CommandPaletteState {
                 "Open VSX Marketplace & Bun Linters",
                 "Ctrl+Shift+X",
                 Action::OpenExtensions,
+            ),
+            cmd(
+                "Git",
+                "Open GitLens Source Control & Diff Viewer",
+                "Ctrl+Shift+G",
+                Action::OpenGitDiff,
+            ),
+            cmd(
+                "Git",
+                "Diff Current File Against Git HEAD",
+                "Alt+D",
+                Action::OpenFileGitDiff,
+            ),
+            cmd(
+                "Git",
+                "Jump to Next Change Hunk",
+                "Alt+]",
+                Action::NextGitHunk,
+            ),
+            cmd(
+                "Git",
+                "Jump to Previous Change Hunk",
+                "Alt+[",
+                Action::PrevGitHunk,
+            ),
+            cmd(
+                "Git",
+                "Toggle GitLens Inline Blame",
+                "",
+                Action::ToggleGitBlame,
             ),
             cmd(
                 "Web3",
@@ -205,7 +278,13 @@ impl CommandPaletteState {
                 "Ctrl+Shift+K",
                 Action::DeleteLine,
             ),
-            cmd("Theme", "Cycle Color Theme", "Alt+T", Action::NextTheme),
+            cmd(
+                "Theme",
+                "Select Color Theme (Live Preview)",
+                "Alt+T",
+                Action::OpenThemePicker,
+            ),
+            cmd("Theme", "Cycle Color Theme", "", Action::NextTheme),
             cmd(
                 "Help",
                 "Keyboard Shortcuts Reference",
@@ -230,6 +309,11 @@ impl CommandPaletteState {
             ));
         }
 
+        let theme_choices: Vec<ThemePickerChoice> = ThemeId::ALL
+            .into_iter()
+            .map(ThemePickerChoice::Builtin)
+            .collect();
+
         let mut state = Self {
             open: None,
             query: String::new(),
@@ -238,6 +322,11 @@ impl CommandPaletteState {
             base_commands,
             custom_theme_commands: Vec::new(),
             filtered: Vec::new(),
+            theme_choices,
+            filtered_themes: Vec::new(),
+            active_theme_name: ThemeId::OneDarkPro.name().to_string(),
+            modal_area: Rect::default(),
+            list_area: Rect::default(),
             unsaved_files: Vec::new(),
         };
         state.refresh();
@@ -254,6 +343,17 @@ impl CommandPaletteState {
                 action: Action::ApplyCustomTheme(t.path.clone(), t.label.clone()),
             })
             .collect();
+
+        self.theme_choices = ThemeId::ALL
+            .into_iter()
+            .map(ThemePickerChoice::Builtin)
+            .chain(themes.iter().map(|t| ThemePickerChoice::Custom {
+                label: t.label.clone(),
+                extension_id: t.extension_id.clone(),
+                path: t.path.clone(),
+            }))
+            .collect();
+
         self.refresh();
     }
 
@@ -263,6 +363,47 @@ impl CommandPaletteState {
         self.selected = 0;
         self.scroll = 0;
         self.refresh();
+    }
+
+    pub fn open_theme_picker(&mut self, current_theme_name: &str) {
+        self.open = Some(OverlayKind::ThemePicker);
+        self.active_theme_name = current_theme_name.to_string();
+        self.query.clear();
+        self.scroll = 0;
+        self.refresh_themes();
+        if let Some(idx) = self.filtered_themes.iter().position(|t| {
+            t.choice
+                .display_name()
+                .eq_ignore_ascii_case(current_theme_name)
+        }) {
+            self.selected = idx;
+        } else {
+            self.selected = 0;
+        }
+    }
+
+    pub fn refresh_themes(&mut self) {
+        self.filtered_themes.clear();
+        self.selected = 0;
+        self.scroll = 0;
+
+        for choice in &self.theme_choices {
+            let haystack = format!("{} {}", choice.display_name(), choice.source_badge());
+            if let Some(m) = fuzzy_match(&self.query, &haystack) {
+                self.filtered_themes.push(FilteredThemeChoice {
+                    choice: choice.clone(),
+                    fuzzy: m,
+                });
+            }
+        }
+        if !self.query.trim().is_empty() {
+            self.filtered_themes
+                .sort_by(|a, b| b.fuzzy.score.cmp(&a.fuzzy.score));
+        }
+    }
+
+    pub fn selected_theme_choice(&self) -> Option<&ThemePickerChoice> {
+        self.filtered_themes.get(self.selected).map(|f| &f.choice)
     }
 
     pub fn open_goto_line(&mut self) {
@@ -318,10 +459,20 @@ impl CommandPaletteState {
     }
 
     pub fn move_down(&mut self) {
-        if self.open == Some(OverlayKind::ShortcutsHelp) {
-            self.scroll = self.scroll.saturating_add(1);
-        } else if self.selected + 1 < self.filtered.len() {
-            self.selected += 1;
+        match self.open {
+            Some(OverlayKind::ShortcutsHelp) => {
+                self.scroll = self.scroll.saturating_add(1);
+            }
+            Some(OverlayKind::ThemePicker) => {
+                if self.selected + 1 < self.filtered_themes.len() {
+                    self.selected += 1;
+                }
+            }
+            _ => {
+                if self.selected + 1 < self.filtered.len() {
+                    self.selected += 1;
+                }
+            }
         }
     }
 

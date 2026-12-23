@@ -15,6 +15,8 @@ pub struct UserConfig {
     #[serde(default = "default_true")]
     pub error_lens: bool,
     #[serde(default = "default_true")]
+    pub git_blame: bool,
+    #[serde(default = "default_true")]
     pub lint_on_save: bool,
     #[serde(default)]
     pub blockchain_mode: bool,
@@ -33,6 +35,7 @@ impl Default for UserConfig {
             custom_theme_path: None,
             icon_mode: "nerd".to_string(),
             error_lens: true,
+            git_blame: true,
             lint_on_save: true,
             blockchain_mode: false,
             installed_linters: Vec::new(),
@@ -66,12 +69,19 @@ impl UserConfig {
     }
 
     pub fn save(&self) {
-        let dir = Self::config_dir();
-        if fs::create_dir_all(&dir).is_err() {
-            return;
+        #[cfg(test)]
+        {
+            let _ = self;
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(Self::config_path(), json);
+        #[cfg(not(test))]
+        {
+            let dir = Self::config_dir();
+            if fs::create_dir_all(&dir).is_err() {
+                return;
+            }
+            if let Ok(json) = serde_json::to_string_pretty(self) {
+                let _ = fs::write(Self::config_path(), json);
+            }
         }
     }
 

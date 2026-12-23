@@ -15,7 +15,7 @@ use crate::core::theme::{Theme, ThemeId};
 use crate::features::blockchain::view::render_blockchain_modal;
 use crate::features::blockchain::{BlockchainState, WorkbenchMode};
 use crate::features::command_palette::view::render_overlay;
-use crate::features::command_palette::{CommandPaletteState, OverlayKind};
+use crate::features::command_palette::{CommandPaletteState, OverlayKind, ThemePickerChoice};
 use crate::features::diagnostics::DiagnosticsState;
 use crate::features::diagnostics::view::render_problems_panel;
 use crate::features::editor::view::render_editor;
@@ -24,7 +24,8 @@ use crate::features::explorer::view::{ACTIVITY_BAR_WIDTH, render_activity_bar, r
 use crate::features::explorer::{ActivityIcon, ExplorerPromptKind, ExplorerState};
 use crate::features::extensions::view::render_extensions_modal;
 use crate::features::extensions::{ExtensionsState, load_vscode_theme_file};
-use crate::features::git::{GitState, compute_line_diffs};
+use crate::features::git::view::render_git_diff_modal;
+use crate::features::git::{GitDiffTab, GitState, compute_hunks, compute_line_diffs};
 use crate::features::integrated_terminal::IntegratedTerminal;
 use crate::features::integrated_terminal::view::render_terminal;
 use crate::features::lsp::view::{render_completion_popup, render_hover_popup};
@@ -85,6 +86,7 @@ pub struct App {
     pub status_geom: StatusBarGeometry,
     pub clipboard: ClipboardService,
     pub should_quit: bool,
+    theme_backup: Option<(ThemeId, Theme)>,
     last_click: Option<(Instant, u16, u16, u8)>,
     dragging_editor: bool,
     last_ext_searched_query: String,
@@ -155,6 +157,7 @@ impl App {
             status_geom: StatusBarGeometry::default(),
             clipboard: ClipboardService::new(),
             should_quit: false,
+            theme_backup: None,
             last_click: None,
             dragging_editor: false,
             last_ext_searched_query: String::new(),
@@ -173,6 +176,10 @@ impl App {
 
     pub fn poll_background_dirty(&mut self) -> bool {
         let mut dirty = self.terminal.take_dirty();
+
+        if self.git.take_blame_dirty() {
+            dirty = true;
+        }
 
         if self.lsp.take_dirty() {
             dirty = true;
@@ -284,16 +291,20 @@ impl App {
             frame,
             horizontal[0],
             &mut self.explorer,
+            self.git.modal.open,
+            self.git.changed_count(),
             self.bottom_panel == BottomPanelMode::Terminal,
             self.bottom_panel == BottomPanelMode::Problems,
             self.extensions.open,
             self.blockchain.is_web3() || self.blockchain.modal_open,
+            self.palette.open == Some(OverlayKind::ThemePicker),
             &theme,
             self.icon_mode,
         );
 
         let mut cursor_target: Option<(u16, u16)> = None;
-        let modal_open = self.quick_open.open
+        let modal_open = self.git.modal.open
+            || self.quick_open.open
             || self.extensions.open
             || self.blockchain.modal_open
             || self.palette.open.is_some();
@@ -318,7 +329,7 @@ impl App {
             horizontal[1]
         };
 
-        // Gather diagnostics & Web3 inline lenses for currently open document.
+        // Gather diagnostics, Web3 inline lenses, & GitLens cursor-line blame for active document.
         let active_path = self.editor.active_doc().and_then(|d| d.path.clone());
         let file_diags = active_path
             .as_deref()
@@ -328,6 +339,16 @@ impl App {
             .as_deref()
             .map(|p| self.blockchain.lenses_for_file(p))
             .unwrap_or_default();
+        let cursor_blame = if self.config.git_blame {
+            self.editor.active_doc().and_then(|d| {
+                d.path
+                    .as_deref()
+                    .and_then(|p| self.git.blame_for(p, d.cursor.line))
+                    .cloned()
+            })
+        } else {
+            None
+        };
 
         // Main column split: Editor pane + optional Bottom Dock (Terminal or Problems).
         if self.bottom_panel != BottomPanelMode::Hidden && main_col.height > 8 {
@@ -346,6 +367,7 @@ impl App {
                 &self.workspace_root,
                 &file_diags,
                 &web3_lenses,
+                cursor_blame.as_ref(),
                 self.config.error_lens,
                 &theme,
                 self.focus == Focus::Editor && !modal_open,
@@ -392,6 +414,7 @@ impl App {
                 &self.workspace_root,
                 &file_diags,
                 &web3_lenses,
+                cursor_blame.as_ref(),
                 self.config.error_lens,
                 &theme,
                 self.focus == Focus::Editor && !modal_open,
@@ -434,7 +457,10 @@ impl App {
         }
 
         // Floating modals render on top and capture cursor.
-        if self.blockchain.modal_open {
+        if self.git.modal.open {
+            render_git_diff_modal(frame, root_area, &mut self.git, &theme, self.icon_mode);
+            cursor_target = None;
+        } else if self.blockchain.modal_open {
             render_blockchain_modal(
                 frame,
                 root_area,
@@ -495,6 +521,12 @@ impl App {
             self.palette.refresh();
             return;
         }
+        if self.palette.open == Some(OverlayKind::ThemePicker) {
+            self.palette.query.push_str(single);
+            self.palette.refresh_themes();
+            self.preview_selected_theme();
+            return;
+        }
         if self.palette.open == Some(OverlayKind::GoToLine) {
             for ch in text.chars().filter(char::is_ascii_digit) {
                 self.palette.query.push(ch);
@@ -543,6 +575,10 @@ impl App {
         }
 
         // 1. Floating modals capture keys first.
+        if self.git.modal.open {
+            self.handle_git_modal_key(key);
+            return;
+        }
         if self.blockchain.modal_open {
             self.handle_blockchain_modal_key(key);
             return;
@@ -641,6 +677,48 @@ impl App {
         // 7. Editor focus (100% modeless VS Code shortcuts).
         if let Some(action) = map_editor_key(key) {
             self.dispatch(action);
+        }
+    }
+
+    fn handle_git_modal_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.git.close_diff_modal(),
+            KeyCode::Up => self.git.modal_move_up(&self.workspace_root),
+            KeyCode::Down => self.git.modal_move_down(&self.workspace_root),
+            KeyCode::PageUp => self.git.modal_scroll_diff(-12),
+            KeyCode::PageDown => self.git.modal_scroll_diff(12),
+            KeyCode::Char('u') if ctrl => self.git.modal_scroll_diff(-12),
+            KeyCode::Char('d') if ctrl => self.git.modal_scroll_diff(12),
+            KeyCode::Char('k') | KeyCode::Char('K') => self.git.modal_scroll_diff(-4),
+            KeyCode::Char('j') | KeyCode::Char('J') => self.git.modal_scroll_diff(4),
+            KeyCode::Tab => self.git.modal_cycle_tab(&self.workspace_root),
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                match self.git.toggle_stage_selected(&self.workspace_root) {
+                    Ok(msg) => {
+                        self.refresh_active_doc_git_diffs();
+                        self.status.notify(msg, ToastKind::Success);
+                    }
+                    Err(err) => {
+                        self.status.notify(err, ToastKind::Warning);
+                    }
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.git.refresh_workspace(&self.workspace_root);
+                self.git.reload_modal_content(&self.workspace_root);
+                self.refresh_active_doc_git_diffs();
+                self.status
+                    .notify("Git status & diffs refreshed", ToastKind::Info);
+            }
+            KeyCode::Enter => {
+                if let Some(path) = self.git.modal_active_path() {
+                    let jump_line = self.git.modal_first_changed_line();
+                    self.git.close_diff_modal();
+                    self.open_file(&path, jump_line);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -781,6 +859,31 @@ impl App {
                 }
                 _ => {}
             },
+            Some(OverlayKind::ThemePicker) => match key.code {
+                KeyCode::Esc => self.cancel_theme_picker(),
+                KeyCode::Up => {
+                    self.palette.move_up();
+                    self.preview_selected_theme();
+                }
+                KeyCode::Down => {
+                    self.palette.move_down();
+                    self.preview_selected_theme();
+                }
+                KeyCode::Enter => {
+                    self.confirm_selected_theme();
+                }
+                KeyCode::Backspace => {
+                    self.palette.query.pop();
+                    self.palette.refresh_themes();
+                    self.preview_selected_theme();
+                }
+                KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                    self.palette.query.push(c);
+                    self.palette.refresh_themes();
+                    self.preview_selected_theme();
+                }
+                _ => {}
+            },
             Some(OverlayKind::CommandPalette) => match key.code {
                 KeyCode::Esc => self.palette.close(),
                 KeyCode::Up => self.palette.move_up(),
@@ -820,7 +923,7 @@ impl App {
                     if !msg.is_empty() {
                         self.status.notify(msg, ToastKind::Success);
                     }
-                    self.git = GitState::refresh(&self.workspace_root);
+                    self.git.refresh_workspace(&self.workspace_root);
                     if let Some(path) = maybe_file {
                         self.open_file(&path, None);
                     }
@@ -930,6 +1033,49 @@ impl App {
         let col = mouse.column;
         let row = mouse.row;
 
+        if self.git.modal.open {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    if contains_point(self.git.modal.geometry.files_area, col, row) {
+                        self.git.modal_move_up(&self.workspace_root);
+                    } else {
+                        self.git.modal_scroll_diff(-4);
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if contains_point(self.git.modal.geometry.files_area, col, row) {
+                        self.git.modal_move_down(&self.workspace_root);
+                    } else {
+                        self.git.modal_scroll_diff(4);
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if !contains_point(self.git.modal.geometry.modal_area, col, row) {
+                        self.git.close_diff_modal();
+                    } else if contains_point(self.git.modal.geometry.files_area, col, row) {
+                        let inner_y = self.git.modal.geometry.files_area.y + 1;
+                        if row >= inner_y {
+                            let rel_row = (row - inner_y) as usize;
+                            if self.git.modal.tab == GitDiffTab::History {
+                                let idx = self.git.modal.commits_scroll + rel_row;
+                                if idx < self.git.modal.commits.len() {
+                                    self.git.modal.selected_commit = idx;
+                                    self.git.modal.diff_scroll = 0;
+                                    self.git.reload_modal_content(&self.workspace_root);
+                                }
+                            } else {
+                                let idx = self.git.modal.files_scroll + rel_row;
+                                if idx < self.git.changed_files.len() {
+                                    self.git.modal_select_file(&self.workspace_root, idx);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.blockchain.modal_open {
             match mouse.kind {
                 MouseEventKind::ScrollUp => self.blockchain.move_up(),
@@ -955,9 +1101,32 @@ impl App {
             return;
         }
         if self.palette.open.is_some() {
+            let is_theme_picker = self.palette.open == Some(OverlayKind::ThemePicker);
             match mouse.kind {
-                MouseEventKind::ScrollUp => self.palette.move_up(),
-                MouseEventKind::ScrollDown => self.palette.move_down(),
+                MouseEventKind::ScrollUp => {
+                    self.palette.move_up();
+                    if is_theme_picker {
+                        self.preview_selected_theme();
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    self.palette.move_down();
+                    if is_theme_picker {
+                        self.preview_selected_theme();
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) if is_theme_picker => {
+                    if contains_point(self.palette.list_area, col, row) {
+                        let rel = (row - self.palette.list_area.y) as usize;
+                        let idx = self.palette.scroll + rel;
+                        if idx < self.palette.filtered_themes.len() {
+                            self.palette.selected = idx;
+                            self.confirm_selected_theme();
+                        }
+                    } else if !contains_point(self.palette.modal_area, col, row) {
+                        self.cancel_theme_picker();
+                    }
+                }
                 _ => {}
             }
             return;
@@ -979,9 +1148,21 @@ impl App {
                     return;
                 }
 
+                // 0b2. Clickable Git branch pill on Status Bar -> opens GitLens & Diff Viewer.
+                if contains_point(self.status_geom.git_rect, col, row) {
+                    self.dispatch(Action::OpenGitDiff);
+                    return;
+                }
+
                 // 0c. Clickable Diagnostics badge on Status Bar -> opens Problems panel.
                 if contains_point(self.status_geom.problems_rect, col, row) {
                     self.dispatch(Action::ToggleProblems);
+                    return;
+                }
+
+                // 0d. Clickable Theme pill on Status Bar -> opens Theme Selector menu.
+                if contains_point(self.status_geom.theme_rect, col, row) {
+                    self.dispatch(Action::OpenThemePicker);
                     return;
                 }
 
@@ -991,6 +1172,7 @@ impl App {
                         match icon {
                             ActivityIcon::Explorer => self.dispatch(Action::ToggleSidebar),
                             ActivityIcon::Search => self.dispatch(Action::OpenGlobalSearch),
+                            ActivityIcon::Git => self.dispatch(Action::OpenGitDiff),
                             ActivityIcon::Extensions => self.dispatch(Action::OpenExtensions),
                             ActivityIcon::Problems => self.dispatch(Action::ToggleProblems),
                             ActivityIcon::Blockchain => self.dispatch(Action::OpenBlockchainPanel),
@@ -998,7 +1180,7 @@ impl App {
                                 self.dispatch(Action::OpenCommandPalette)
                             }
                             ActivityIcon::Terminal => self.dispatch(Action::ToggleTerminal),
-                            ActivityIcon::Theme => self.dispatch(Action::NextTheme),
+                            ActivityIcon::Theme => self.dispatch(Action::OpenThemePicker),
                             ActivityIcon::Help => self.dispatch(Action::OpenShortcutsHelp),
                             ActivityIcon::Quit => self.dispatch(Action::Quit),
                         }
@@ -1086,7 +1268,7 @@ impl App {
                     }
                 }
 
-                // 6. Editor code canvas click (Ctrl+Click = LSP Go to Definition!).
+                // 6. Editor code canvas click (Ctrl+Click = LSP Go to Definition, Gutter click = Git Diff).
                 if contains_point(self.editor.geometry.text_area, col, row) {
                     self.focus = Focus::Editor;
                     self.lsp.close_popups();
@@ -1094,6 +1276,16 @@ impl App {
                     let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
                     let ctrl = mouse.modifiers.contains(KeyModifiers::CONTROL);
                     let (target_line, target_col) = self.screen_to_doc_pos(col, row);
+
+                    if col < self.editor.geometry.text_area.x + 2
+                        && self
+                            .editor
+                            .active_doc()
+                            .is_some_and(|d| d.git_diffs.contains_key(&target_line))
+                    {
+                        self.dispatch(Action::OpenFileGitDiff);
+                        return;
+                    }
 
                     if let Some(doc) = self.editor.active_doc_mut() {
                         if ctrl {
@@ -1206,7 +1398,38 @@ impl App {
                 self.palette.close();
                 self.quick_open.close();
                 self.blockchain.close_modal();
+                self.git.close_diff_modal();
                 self.extensions.open_modal();
+            }
+            Action::OpenGitDiff => {
+                self.palette.close();
+                self.quick_open.close();
+                self.extensions.close();
+                self.blockchain.close_modal();
+                self.git.open_diff_modal(&self.workspace_root, None);
+            }
+            Action::OpenFileGitDiff => {
+                self.palette.close();
+                self.quick_open.close();
+                self.extensions.close();
+                self.blockchain.close_modal();
+                let active_file = self.editor.active_doc().and_then(|d| d.path.clone());
+                self.git
+                    .open_diff_modal(&self.workspace_root, active_file.as_deref());
+            }
+            Action::NextGitHunk => self.jump_git_hunk(true),
+            Action::PrevGitHunk => self.jump_git_hunk(false),
+            Action::ToggleGitBlame => {
+                self.config.git_blame = !self.config.git_blame;
+                self.config.save();
+                if self.config.git_blame
+                    && let Some(path) = self.editor.active_doc().and_then(|d| d.path.clone())
+                {
+                    self.git.request_blame(&path, false);
+                }
+                let state = if self.config.git_blame { "ON" } else { "OFF" };
+                self.status
+                    .notify(format!("GitLens Inline Blame: {state}"), ToastKind::Info);
             }
             Action::ToggleBlockchainMode => {
                 self.blockchain.mode = self.blockchain.mode.toggle();
@@ -1225,6 +1448,7 @@ impl App {
                 self.palette.close();
                 self.quick_open.close();
                 self.extensions.close();
+                self.git.close_diff_modal();
                 self.blockchain.open_modal(&self.workspace_root);
             }
             Action::ExportAuditReport => {
@@ -1248,11 +1472,13 @@ impl App {
             Action::OpenQuickOpen => {
                 self.palette.close();
                 self.extensions.close();
+                self.git.close_diff_modal();
                 self.quick_open.open_quick_open(&self.workspace_root);
             }
             Action::OpenGlobalSearch => {
                 self.palette.close();
                 self.extensions.close();
+                self.git.close_diff_modal();
                 let seed = self
                     .editor
                     .active_doc()
@@ -1264,18 +1490,30 @@ impl App {
             Action::OpenCommandPalette => {
                 self.quick_open.close();
                 self.extensions.close();
+                self.git.close_diff_modal();
                 self.palette.open_palette();
+            }
+            Action::OpenThemePicker => {
+                self.quick_open.close();
+                self.extensions.close();
+                self.blockchain.close_modal();
+                self.git.close_diff_modal();
+                self.theme_backup = Some((self.theme_id, self.active_theme.clone()));
+                self.palette
+                    .open_theme_picker(&self.active_theme.display_name);
             }
             Action::OpenGoToLine => {
                 if self.editor.active_doc().is_some() {
                     self.quick_open.close();
                     self.extensions.close();
+                    self.git.close_diff_modal();
                     self.palette.open_goto_line();
                 }
             }
             Action::OpenShortcutsHelp => {
                 self.quick_open.close();
                 self.extensions.close();
+                self.git.close_diff_modal();
                 self.palette.open_shortcuts_help();
             }
             Action::OpenFind => {
@@ -1391,8 +1629,13 @@ impl App {
             }
             Action::RefreshExplorer => {
                 self.explorer.refresh();
-                self.git = GitState::refresh(&self.workspace_root);
+                self.git.refresh_workspace(&self.workspace_root);
                 self.refresh_active_doc_git_diffs();
+                if self.config.git_blame
+                    && let Some(path) = self.editor.active_doc().and_then(|d| d.path.clone())
+                {
+                    self.git.request_blame(&path, true);
+                }
                 self.status
                     .notify("Workspace & Git status refreshed", ToastKind::Info);
             }
@@ -1454,8 +1697,11 @@ impl App {
                         .unwrap_or(&saved_path)
                         .to_string_lossy()
                         .into_owned();
-                    self.git = GitState::refresh(&self.workspace_root);
+                    self.git.refresh_workspace(&self.workspace_root);
                     self.refresh_active_doc_git_diffs();
+                    if self.config.git_blame {
+                        self.git.request_blame(&saved_path, true);
+                    }
                     self.explorer.refresh();
                     if let Some(doc) = self.editor.active_doc() {
                         self.lsp.notify_save(doc);
@@ -1481,8 +1727,13 @@ impl App {
             Action::SaveAll => {
                 let results = self.editor.save_all();
                 let saved = results.iter().filter(|r| r.is_ok()).count();
-                self.git = GitState::refresh(&self.workspace_root);
+                self.git.refresh_workspace(&self.workspace_root);
                 self.refresh_active_doc_git_diffs();
+                if self.config.git_blame
+                    && let Some(path) = self.editor.active_doc().and_then(|d| d.path.clone())
+                {
+                    self.git.request_blame(&path, true);
+                }
                 self.trigger_linter_for_active();
                 self.status
                     .notify(format!("Saved {saved} file(s)"), ToastKind::Success);
@@ -1506,6 +1757,7 @@ impl App {
                         .collect();
                     self.quick_open.close();
                     self.extensions.close();
+                    self.git.close_diff_modal();
                     self.palette.open_quit_confirm(unsaved);
                 } else {
                     self.should_quit = true;
@@ -1541,6 +1793,102 @@ impl App {
 
             other => self.apply_editor_action(other),
         }
+    }
+
+    fn preview_selected_theme(&mut self) {
+        let Some(choice) = self.palette.selected_theme_choice().cloned() else {
+            return;
+        };
+        match choice {
+            ThemePickerChoice::Builtin(id) => {
+                self.theme_id = id;
+                self.active_theme = id.palette();
+            }
+            ThemePickerChoice::Custom { path, label, .. } => {
+                if let Some((custom, syntect_opt)) = load_vscode_theme_file(&path, &label) {
+                    if let Some(st) = syntect_opt {
+                        self.editor
+                            .highlighter
+                            .register_theme(custom.syntect_theme.clone(), st);
+                    }
+                    self.active_theme = custom;
+                }
+            }
+        }
+    }
+
+    fn confirm_selected_theme(&mut self) {
+        let Some(choice) = self.palette.selected_theme_choice().cloned() else {
+            self.palette.close();
+            self.theme_backup = None;
+            return;
+        };
+        self.theme_backup = None;
+        self.palette.close();
+        match choice {
+            ThemePickerChoice::Builtin(id) => {
+                self.dispatch(Action::SetTheme(id));
+            }
+            ThemePickerChoice::Custom { path, label, .. } => {
+                self.apply_custom_theme(&path, &label);
+            }
+        }
+    }
+
+    fn cancel_theme_picker(&mut self) {
+        if let Some((prev_id, prev_theme)) = self.theme_backup.take() {
+            self.theme_id = prev_id;
+            self.active_theme = prev_theme;
+        }
+        self.palette.close();
+    }
+
+    fn jump_git_hunk(&mut self, forward: bool) {
+        let Some((path, cur_line)) = self
+            .editor
+            .active_doc()
+            .and_then(|d| d.path.clone().map(|p| (p, d.cursor.line)))
+        else {
+            self.status.notify(
+                "Save or open a tracked file to jump Git hunks",
+                ToastKind::Info,
+            );
+            return;
+        };
+
+        let hunks = compute_hunks(&path);
+        if hunks.is_empty() {
+            self.status
+                .notify("No Git changes in current file", ToastKind::Info);
+            return;
+        }
+
+        let target_idx = if forward {
+            hunks
+                .iter()
+                .position(|h| h.new_start > cur_line)
+                .unwrap_or(0)
+        } else {
+            hunks
+                .iter()
+                .rposition(|h| h.new_start < cur_line)
+                .unwrap_or(hunks.len() - 1)
+        };
+
+        let hunk = &hunks[target_idx];
+        if let Some(doc) = self.editor.active_doc_mut() {
+            doc.goto_line(hunk.new_start + 1);
+        }
+        self.status.notify(
+            format!(
+                "Git hunk {}/{} (+{} -{})",
+                target_idx + 1,
+                hunks.len(),
+                hunk.added,
+                hunk.removed
+            ),
+            ToastKind::Info,
+        );
     }
 
     fn apply_custom_theme(&mut self, path: &Path, label: &str) {
@@ -1768,6 +2116,9 @@ impl App {
                     }
                     doc.git_diffs = compute_line_diffs(path);
                 }
+                if self.config.git_blame && path.exists() {
+                    self.git.request_blame(path, false);
+                }
                 if let Some(doc_ref) = self.editor.active_doc() {
                     self.lsp
                         .ensure_document_opened(&self.workspace_root, doc_ref);
@@ -1994,5 +2345,90 @@ mod tests {
             .map(|d| d.line_string(2))
             .unwrap_or_default();
         assert_eq!(line, "    calculate_rent");
+    }
+
+    #[test]
+    fn theme_picker_previews_live_cancels_on_esc_and_applies_on_enter() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        let backend = TestBackend::new(110, 32);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("initial draw");
+
+        // Clicking the Status Bar theme pill opens the Theme Picker menu (no tap-to-cycle).
+        let theme_rect = app.status_geom.theme_rect;
+        assert!(theme_rect.width > 0);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: theme_rect.x + 1,
+            row: theme_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.palette.open, Some(OverlayKind::ThemePicker));
+        assert_eq!(app.theme_id, ThemeId::OneDarkPro);
+        terminal.draw(|f| app.render(f)).expect("theme picker draw");
+
+        // Moving down previews Tokyo Night live without closing.
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert_eq!(app.theme_id, ThemeId::TokyoNight);
+        assert_eq!(app.palette.open, Some(OverlayKind::ThemePicker));
+
+        // Pressing Esc cancels and restores One Dark Pro.
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert_eq!(app.palette.open, None);
+        assert_eq!(app.theme_id, ThemeId::OneDarkPro);
+
+        // Re-opening, moving down, and pressing Enter confirms Tokyo Night.
+        app.dispatch(Action::OpenThemePicker);
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(app.palette.open, None);
+        assert_eq!(app.theme_id, ThemeId::TokyoNight);
+    }
+
+    #[test]
+    fn git_diff_modal_opens_switches_tabs_and_renders_cleanly() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).expect("backend");
+
+        app.dispatch(Action::OpenGitDiff);
+        assert!(app.git.modal.open);
+        assert_eq!(app.git.modal.tab, GitDiffTab::Working);
+        terminal
+            .draw(|f| app.render(f))
+            .expect("git working diff draw");
+
+        // Tab -> Staged Diff
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        assert_eq!(app.git.modal.tab, GitDiffTab::Staged);
+        terminal
+            .draw(|f| app.render(f))
+            .expect("git staged diff draw");
+
+        // Tab -> File History
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        assert_eq!(app.git.modal.tab, GitDiffTab::History);
+        terminal.draw(|f| app.render(f)).expect("git history draw");
+
+        // Esc closes cleanly
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!app.git.modal.open);
     }
 }
