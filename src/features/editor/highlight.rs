@@ -4,10 +4,12 @@ use std::path::Path;
 use ratatui::style::Color;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Style as SyntectStyle, Theme as SyntectTheme, ThemeSet};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::parsing::{SyntaxDefinition, SyntaxReference, SyntaxSet};
 
 use crate::core::theme::builtin_one_dark_pro_syntect_theme;
 use crate::features::editor::buffer::Document;
+
+const SOLIDITY_SYNTAX: &str = include_str!("syntaxes/solidity.sublime-syntax");
 
 /// Styled text segment for a single line.
 #[derive(Debug, Clone)]
@@ -41,13 +43,21 @@ impl Default for SyntaxHighlighter {
 
 impl SyntaxHighlighter {
     pub fn new() -> Self {
+        let mut syntax_builder = SyntaxSet::load_defaults_newlines().into_builder();
+        if let Ok(solidity) =
+            SyntaxDefinition::load_from_str(SOLIDITY_SYNTAX, true, Some("Solidity"))
+        {
+            syntax_builder.add(solidity);
+        }
+        let syntax_set = syntax_builder.build();
+
         let mut theme_set = ThemeSet::load_defaults();
         theme_set.themes.insert(
             "vcode-one-dark-pro".to_string(),
             builtin_one_dark_pro_syntect_theme(),
         );
         Self {
-            syntax_set: SyntaxSet::load_defaults_newlines(),
+            syntax_set,
             theme_set,
             cache: HashMap::new(),
         }
@@ -210,7 +220,6 @@ impl SyntaxHighlighter {
                 .to_lowercase();
             let fallback_ext = match ext.as_str() {
                 "ts" | "tsx" | "mts" | "cts" | "jsx" => Some("js"),
-                "sol" => Some("cpp"),
                 "toml" | "env" => Some("ini"),
                 "prisma" => Some("rs"),
                 "mdx" => Some("md"),
@@ -234,5 +243,88 @@ fn convert_segment(style: SyntectStyle, text: &str) -> StyledSegment {
         bold: style.font_style.contains(FontStyle::BOLD),
         italic: style.font_style.contains(FontStyle::ITALIC),
         text: text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn loads_dedicated_solidity_syntax_and_highlights_keywords_and_types() {
+        let hl = SyntaxHighlighter::new();
+        let sol_path = PathBuf::from("src/Counter.sol");
+        let syntax = hl.find_syntax(Some(&sol_path));
+        assert_eq!(syntax.name, "Solidity");
+
+        let code = "pragma solidity ^0.8.28;\ncontract Counter {\n    mapping(address => uint256) public balances;\n    uint256 public constant MAX_SUPPLY = 1_000 ether;\n    function setNumber(uint256 x) external { require(msg.sender != address(0)); }\n}\n";
+        let lines = hl.highlight_preview(
+            &sol_path,
+            code,
+            "vcode-one-dark-pro",
+            10,
+            Color::Rgb(171, 178, 191),
+        );
+        assert_eq!(lines.len(), 6);
+
+        // `pragma` purple (#C678DD), `solidity` cyan (#56B6C2), `0.8.28` orange (#D19A66).
+        assert_eq!(
+            lines[0].iter().find(|s| s.text == "pragma").map(|s| s.fg),
+            Some(Color::Rgb(198, 120, 221))
+        );
+        assert_eq!(
+            lines[0].iter().find(|s| s.text == "solidity").map(|s| s.fg),
+            Some(Color::Rgb(86, 182, 194))
+        );
+        assert_eq!(
+            lines[0].iter().find(|s| s.text == "0.8.28").map(|s| s.fg),
+            Some(Color::Rgb(209, 154, 102))
+        );
+
+        // `contract` purple (#C678DD) and `Counter` gold (#E5C07B).
+        let contract_seg = lines[1].iter().find(|s| s.text == "contract");
+        let counter_seg = lines[1].iter().find(|s| s.text == "Counter");
+        assert_eq!(contract_seg.map(|s| s.fg), Some(Color::Rgb(198, 120, 221)));
+        assert_eq!(counter_seg.map(|s| s.fg), Some(Color::Rgb(229, 192, 123)));
+
+        // `mapping` & `public` purple (#C678DD), `address` & `uint256` gold (#E5C07B).
+        assert_eq!(
+            lines[2].iter().find(|s| s.text == "mapping").map(|s| s.fg),
+            Some(Color::Rgb(198, 120, 221))
+        );
+        assert_eq!(
+            lines[2].iter().find(|s| s.text == "address").map(|s| s.fg),
+            Some(Color::Rgb(229, 192, 123))
+        );
+        assert_eq!(
+            lines[2].iter().find(|s| s.text == "uint256").map(|s| s.fg),
+            Some(Color::Rgb(229, 192, 123))
+        );
+        assert_eq!(
+            lines[2].iter().find(|s| s.text == "public").map(|s| s.fg),
+            Some(Color::Rgb(198, 120, 221))
+        );
+
+        // `MAX_SUPPLY` and `ether` orange (#D19A66).
+        assert_eq!(
+            lines[3]
+                .iter()
+                .find(|s| s.text == "MAX_SUPPLY")
+                .map(|s| s.fg),
+            Some(Color::Rgb(209, 154, 102))
+        );
+        assert_eq!(
+            lines[3].iter().find(|s| s.text == "ether").map(|s| s.fg),
+            Some(Color::Rgb(209, 154, 102))
+        );
+
+        // `setNumber` and `require` blue (#61AFEF), `msg` coral (#E06C75).
+        let fn_seg = lines[4].iter().find(|s| s.text == "setNumber");
+        let req_seg = lines[4].iter().find(|s| s.text == "require");
+        let msg_seg = lines[4].iter().find(|s| s.text == "msg");
+        assert_eq!(fn_seg.map(|s| s.fg), Some(Color::Rgb(97, 175, 239)));
+        assert_eq!(req_seg.map(|s| s.fg), Some(Color::Rgb(97, 175, 239)));
+        assert_eq!(msg_seg.map(|s| s.fg), Some(Color::Rgb(224, 108, 117)));
     }
 }

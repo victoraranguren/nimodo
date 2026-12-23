@@ -1,0 +1,143 @@
+%YAML 1.2
+---
+name: Solidity
+file_extensions:
+  - sol
+scope: source.solidity
+
+contexts:
+  main:
+    - include: comments
+    - include: strings
+    - include: pragma
+    - include: declarations
+    - include: keywords
+    - include: types
+    - include: globals_and_builtins
+    - include: constants_and_numbers
+    - include: calls_and_members
+    - include: operators
+
+  comments:
+    - match: '///'
+      scope: punctuation.definition.comment.solidity
+      push:
+        - meta_scope: comment.line.documentation.solidity
+        - match: '@(?:title|author|notice|dev|param|return|inheritdoc|custom:[a-zA-Z0-9_-]+)\b'
+          scope: keyword.other.documentation.solidity
+        - match: '\n'
+          pop: true
+    - match: '//'
+      scope: punctuation.definition.comment.solidity
+      push:
+        - meta_scope: comment.line.double-slash.solidity
+        - match: '\n'
+          pop: true
+    - match: '/\*'
+      scope: punctuation.definition.comment.begin.solidity
+      push:
+        - meta_scope: comment.block.solidity
+        - match: '@(?:title|author|notice|dev|param|return|inheritdoc|custom:[a-zA-Z0-9_-]+)\b'
+          scope: keyword.other.documentation.solidity
+        - match: '\*/'
+          scope: punctuation.definition.comment.end.solidity
+          pop: true
+
+  strings:
+    - match: '\b(?:hex|unicode)"'
+      scope: string.quoted.double.solidity
+      push:
+        - meta_scope: string.quoted.double.solidity
+        - match: '\\.'
+          scope: constant.character.escape.solidity
+        - match: '"'
+          scope: punctuation.definition.string.end.solidity
+          pop: true
+    - match: '"'
+      scope: punctuation.definition.string.begin.solidity
+      push:
+        - meta_scope: string.quoted.double.solidity
+        - match: '\\.'
+          scope: constant.character.escape.solidity
+        - match: '"'
+          scope: punctuation.definition.string.end.solidity
+          pop: true
+    - match: "'"
+      scope: punctuation.definition.string.begin.solidity
+      push:
+        - meta_scope: string.quoted.single.solidity
+        - match: '\\.'
+          scope: constant.character.escape.solidity
+        - match: "'"
+          scope: punctuation.definition.string.end.solidity
+          pop: true
+
+  pragma:
+    - match: '\b(pragma)\s+(solidity|abicoder|experimental)\b'
+      captures:
+        1: keyword.control.pragma.solidity
+        2: support.constant.pragma.solidity
+
+  declarations:
+    - match: '\b(?:(abstract)\s+)?(contract|interface|library|struct|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)'
+      captures:
+        1: storage.modifier.solidity
+        2: storage.type.contract.solidity
+        3: entity.name.type.solidity
+    - match: '\b(function|modifier|event|error)\s+([A-Za-z_$][A-Za-z0-9_$]*)'
+      captures:
+        1: storage.type.function.solidity
+        2: entity.name.function.solidity
+    - match: '\b(constructor|receive|fallback)\b'
+      scope: storage.type.function.solidity
+
+  keywords:
+    - match: '\b(?:import|from|as|is|using|for|if|else|while|do|break|continue|return|returns|try|catch|revert|emit|new|delete|unchecked|assembly|type|override|virtual|anonymous|indexed|let|switch|case|default)\b'
+      scope: keyword.control.solidity
+    - match: '\b(?:mapping)\b'
+      scope: storage.type.mapping.solidity
+    - match: '\b(?:public|private|internal|external|view|pure|payable|constant|immutable|memory|storage|calldata|transient)\b'
+      scope: storage.modifier.solidity
+
+  types:
+    - match: '\b(?:address|bool|string|bytes(?:[1-9]|[12][0-9]|3[0-2])?|u?int(?:8|16|24|32|40|48|56|64|72|80|88|96|104|112|120|128|136|144|152|160|168|176|184|192|200|208|216|224|232|240|248|256)?|u?fixed)\b'
+      scope: support.type.solidity
+
+  globals_and_builtins:
+    - match: '\b(?:msg|block|tx|abi|this|super)\b'
+      scope: variable.language.solidity
+    - match: '\b(?:require|assert|keccak256|sha256|ripemd160|ecrecover|addmod|mulmod|selfdestruct|blockhash|blobhash|gasleft)\b'
+      scope: support.function.solidity
+
+  constants_and_numbers:
+    - match: '\b(?:true|false)\b'
+      scope: constant.language.boolean.solidity
+    - match: '\b(?:wei|gwei|ether|seconds|minutes|hours|days|weeks)\b'
+      scope: constant.language.unit.solidity
+    - match: '\b0[xX][0-9a-fA-F_]+\b'
+      scope: constant.numeric.hex.solidity
+    - match: '\b[0-9]+\.[0-9]+\.[0-9]+\b'
+      scope: constant.numeric.semver.solidity
+    - match: '\b[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?\b'
+      scope: constant.numeric.decimal.solidity
+
+  calls_and_members:
+    - match: '\b([a-z_$][A-Za-z0-9_$]*)\s*(?=\()'
+      captures:
+        1: meta.function-call.solidity
+    - match: '(\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*(?=\()'
+      captures:
+        1: punctuation.accessor.solidity
+        2: support.function.method.solidity
+    - match: '(\.)([A-Za-z_$][A-Za-z0-9_$]*)\b'
+      captures:
+        1: punctuation.accessor.solidity
+        2: variable.other.member.solidity
+    - match: '\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b'
+      scope: variable.other.constant.solidity
+    - match: '\b[A-Z][A-Za-z0-9_]*\b'
+      scope: entity.name.type.solidity
+
+  operators:
+    - match: '=>|==|!=|<=|>=|&&|\|\||<<|>>|\+=|-=|\*=|/=|%=|\+\+|--|[+\-*/%=<>!&|^~?:]'
+      scope: keyword.operator.solidity
