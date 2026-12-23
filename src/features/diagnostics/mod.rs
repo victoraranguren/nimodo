@@ -171,14 +171,14 @@ impl DiagnosticsState {
     }
 
     /// Merges live `textDocument/publishDiagnostics` pushed by an LSP server for `file_path`
-    /// while preserving Blockchain Mode (`vcode-web3`) security findings intact.
+    /// while preserving Blockchain Mode (`novim-web3`) security findings intact.
     pub fn merge_lsp_diagnostics(&mut self, file_path: PathBuf, new_diags: Vec<Diagnostic>) {
         let canonical = file_path
             .canonicalize()
             .unwrap_or_else(|_| file_path.clone());
         self.items.retain(|d| {
             let dp = d.path.canonicalize().unwrap_or_else(|_| d.path.clone());
-            dp != canonical || d.source.starts_with("vcode-web3")
+            dp != canonical || d.source.starts_with("novim-web3")
         });
         self.items.extend(new_diags);
         self.items.sort_by(|a, b| {

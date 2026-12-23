@@ -208,7 +208,7 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         keys: "Ctrl+Q / Alt+F4",
-        label: "Quit vcode (or click [× Quit])",
+        label: "Quit novim (or click [× Quit])",
         category: "File",
     },
 ];

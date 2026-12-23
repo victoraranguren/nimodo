@@ -149,22 +149,28 @@ impl ExtensionsState {
         self.installed_themes.clear();
         self.installed_icon_themes.clear();
 
-        // 1. Scan extensions installed directly inside vcode (~/.config/vcode/extensions).
-        let vcode_dir = UserConfig::extensions_dir();
-        if let Ok(entries) = fs::read_dir(&vcode_dir) {
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
+        // 1. Scan extensions installed directly inside novim (~/.config/novim/extensions)
+        //    plus legacy ~/.config/vcode/extensions so existing installs keep working.
+        for ext_dir in [
+            UserConfig::extensions_dir(),
+            UserConfig::legacy_config_dir().join("extensions"),
+        ] {
+            if let Ok(entries) = fs::read_dir(&ext_dir) {
+                for entry in entries.flatten() {
+                    if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    let ext_id = entry.file_name().to_string_lossy().into_owned();
+                    self.installed_ids.push(ext_id.clone());
+                    self.installed_themes
+                        .extend(scan_themes_in_extension(&entry.path(), &ext_id));
+                    self.installed_icon_themes
+                        .extend(scan_icon_themes_in_extension(&entry.path(), &ext_id));
                 }
-                let ext_id = entry.file_name().to_string_lossy().into_owned();
-                self.installed_ids.push(ext_id.clone());
-                self.installed_themes
-                    .extend(scan_themes_in_extension(&entry.path(), &ext_id));
-                self.installed_icon_themes
-                    .extend(scan_icon_themes_in_extension(&entry.path(), &ext_id));
             }
         }
         self.installed_ids.sort();
+        self.installed_ids.dedup();
 
         // 2. Auto-discover VS Code color & icon themes already installed on this machine
         //    (~/.vscode/extensions and ~/.vscode-oss/extensions).
@@ -651,7 +657,7 @@ fn install_extension_blocking(
     let mut discovered_themes = Vec::new();
     let mut discovered_icon_themes = Vec::new();
     if let Some(url) = download_url {
-        let tmp_vsix = std::env::temp_dir().join(format!("vcode-{}.vsix", ext.id));
+        let tmp_vsix = std::env::temp_dir().join(format!("novim-{}.vsix", ext.id));
         let dl = Command::new("curl")
             .args(["-sSL", "--max-time", "30", "-o"])
             .arg(&tmp_vsix)
@@ -691,7 +697,7 @@ fn install_extension_blocking(
     }
 
     // Write marker file so even curated linter packs show as installed.
-    let _ = fs::write(ext_root.join(".vcode-installed"), &ext.id);
+    let _ = fs::write(ext_root.join(".novim-installed"), &ext.id);
 
     if notes.is_empty() {
         notes.push("activated".to_string());
@@ -852,7 +858,7 @@ fn curated_extensions() -> Vec<MarketplaceExtension> {
             namespace: "PKief".to_string(),
             name: "material-icon-theme".to_string(),
             display_name: "Material Icon Theme (VS Code Icons)".to_string(),
-            description: "The iconic Material Design file & folder icons for VS Code. Loads exact file/folder rules and authentic SVG colors live in vcode.".to_string(),
+            description: "The iconic Material Design file & folder icons for VS Code. Loads exact file/folder rules and authentic SVG colors live in novim.".to_string(),
             version: "latest".to_string(),
             download_url: None,
             bun_package: None,
@@ -876,7 +882,7 @@ fn curated_extensions() -> Vec<MarketplaceExtension> {
             namespace: "miguelsolorio".to_string(),
             name: "symbols".to_string(),
             display_name: "Symbols Icon Theme (Open VSX)".to_string(),
-            description: "Minimalist Symbols file & folder icon theme compatible with VS Code and vcode.".to_string(),
+            description: "Minimalist Symbols file & folder icon theme compatible with VS Code and novim.".to_string(),
             version: "latest".to_string(),
             download_url: None,
             bun_package: None,
@@ -888,7 +894,7 @@ fn curated_extensions() -> Vec<MarketplaceExtension> {
             namespace: "zhuangtongfa".to_string(),
             name: "material-theme".to_string(),
             display_name: "One Dark Pro (Open VSX Theme)".to_string(),
-            description: "Atom's iconic One Dark theme for VS Code. Downloads `.vsix` from Open VSX and loads its colors live into vcode.".to_string(),
+            description: "Atom's iconic One Dark theme for VS Code. Downloads `.vsix` from Open VSX and loads its colors live into novim.".to_string(),
             version: "latest".to_string(),
             download_url: None,
             bun_package: None,

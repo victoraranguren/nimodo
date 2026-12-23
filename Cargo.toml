@@ -1,16 +1,16 @@
 [package]
-name = "vcode"
+name = "novim"
 version = "0.6.0"
 edition = "2024"
 authors = ["Victor Aranguren"]
-description = "VS Code-inspired terminal code editor in Rust — zero Vim modes, full VS Code themes, Open VSX, and Standard/Blockchain (Solana + EVM) modes."
+description = "VS Code inside your terminal in Rust — zero Vim modes, VS Code color & icon themes, Open VSX, GitLens, multi-session terminal, native LSP, and Standard/Blockchain (Solana + EVM) modes."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-keywords = ["editor", "tui", "vscode", "solana", "solidity"]
+keywords = ["editor", "tui", "vscode", "novim", "solana"]
 categories = ["command-line-utilities", "development-tools", "text-editors"]
 
 [[bin]]
-name = "vcode"
+name = "novim"
 path = "src/main.rs"
 
 [dependencies]

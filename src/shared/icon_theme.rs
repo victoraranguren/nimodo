@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn loads_vscode_icon_theme_and_extracts_svg_colors_for_files_and_folders() {
-        let dir = std::env::temp_dir().join(format!("vcode_icontheme_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("novim_icontheme_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("icons")).expect("mkdir");
         fs::write(

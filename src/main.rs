@@ -83,9 +83,9 @@ enum Commands {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "vcode",
+    name = "novim",
     version,
-    about = "VS Code-inspired terminal code editor in Rust — zero Vim modes, VS Code themes, Open VSX, Standard & Blockchain (Solana + EVM) modes."
+    about = "VS Code inside your terminal in Rust — zero Vim modes, VS Code color & icon themes, Open VSX, GitLens, multi-session terminal, native LSP, and Standard/Blockchain (Solana + EVM) modes."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -120,7 +120,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("vcode error: {err:#}");
+            eprintln!("novim error: {err:#}");
             ExitCode::FAILURE
         }
     }

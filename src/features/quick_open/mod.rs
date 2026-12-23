@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn async_global_grep_supports_plain_and_regex_modes() {
-        let dir = std::env::temp_dir().join(format!("vcode_grep_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("novim_grep_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         fs::write(

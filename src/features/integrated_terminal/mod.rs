@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use ratatui::layout::Rect;
 
-use crate::core::error::VCodeError;
+use crate::core::error::NovimError;
 
 /// Individual PTY terminal session with its own shell, alias, scrollback, and vt100 screen.
 pub struct TerminalSession {
@@ -29,7 +29,7 @@ impl TerminalSession {
         cols: u16,
         alias_override: Option<String>,
         dirty: Arc<AtomicBool>,
-    ) -> Result<Self, VCodeError> {
+    ) -> Result<Self, NovimError> {
         let rows = rows.max(4);
         let cols = cols.max(20);
         let pty_system = native_pty_system();
@@ -40,7 +40,7 @@ impl TerminalSession {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| VCodeError::TerminalSpawn(e.to_string()))?;
+            .map_err(|e| NovimError::TerminalSpawn(e.to_string()))?;
 
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
         let shell_label = Path::new(&shell)
@@ -56,16 +56,16 @@ impl TerminalSession {
         let _child = pair
             .slave
             .spawn_command(cmd)
-            .map_err(|e| VCodeError::TerminalSpawn(e.to_string()))?;
+            .map_err(|e| NovimError::TerminalSpawn(e.to_string()))?;
 
         let mut reader = pair
             .master
             .try_clone_reader()
-            .map_err(|e| VCodeError::TerminalSpawn(e.to_string()))?;
+            .map_err(|e| NovimError::TerminalSpawn(e.to_string()))?;
         let writer = pair
             .master
             .take_writer()
-            .map_err(|e| VCodeError::TerminalSpawn(e.to_string()))?;
+            .map_err(|e| NovimError::TerminalSpawn(e.to_string()))?;
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 500)));
         let parser_bg = Arc::clone(&parser);
@@ -263,7 +263,7 @@ impl IntegratedTerminal {
         self.sessions.get_mut(self.active)
     }
 
-    pub fn ensure_started(&mut self, cwd: &Path, rows: u16, cols: u16) -> Result<(), VCodeError> {
+    pub fn ensure_started(&mut self, cwd: &Path, rows: u16, cols: u16) -> Result<(), NovimError> {
         if !self.sessions.is_empty() {
             return Ok(());
         }
@@ -277,7 +277,7 @@ impl IntegratedTerminal {
         rows: u16,
         cols: u16,
         alias: Option<String>,
-    ) -> Result<usize, VCodeError> {
+    ) -> Result<usize, NovimError> {
         let session = TerminalSession::spawn(cwd, rows, cols, alias, Arc::clone(&self.dirty))?;
         self.sessions.push(session);
         self.active = self.sessions.len() - 1;

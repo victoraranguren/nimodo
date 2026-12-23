@@ -53,7 +53,7 @@ impl SyntaxHighlighter {
 
         let mut theme_set = ThemeSet::load_defaults();
         theme_set.themes.insert(
-            "vcode-one-dark-pro".to_string(),
+            "novim-one-dark-pro".to_string(),
             builtin_one_dark_pro_syntect_theme(),
         );
         Self {
@@ -262,7 +262,7 @@ mod tests {
         let lines = hl.highlight_preview(
             &sol_path,
             code,
-            "vcode-one-dark-pro",
+            "novim-one-dark-pro",
             10,
             Color::Rgb(171, 178, 191),
         );

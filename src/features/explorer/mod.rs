@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use ratatui::layout::Rect;
 
-use crate::core::error::VCodeError;
+use crate::core::error::NovimError;
 
 #[derive(Debug, Clone)]
 pub struct TreeEntry {
@@ -262,7 +262,7 @@ impl ExplorerState {
     }
 
     /// Executes the active explorer prompt and returns an optional newly created file to open.
-    pub fn confirm_prompt(&mut self) -> Result<(String, Option<PathBuf>), VCodeError> {
+    pub fn confirm_prompt(&mut self) -> Result<(String, Option<PathBuf>), NovimError> {
         let Some(prompt) = self.prompt.take() else {
             return Ok((String::new(), None));
         };
@@ -275,13 +275,13 @@ impl ExplorerState {
                 }
                 let target = dir.join(&name);
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|source| VCodeError::FileIo {
+                    fs::create_dir_all(parent).map_err(|source| NovimError::FileIo {
                         path: target.clone(),
                         source,
                     })?;
                 }
                 if !target.exists() {
-                    fs::write(&target, "").map_err(|source| VCodeError::FileIo {
+                    fs::write(&target, "").map_err(|source| NovimError::FileIo {
                         path: target.clone(),
                         source,
                     })?;
@@ -294,7 +294,7 @@ impl ExplorerState {
                     return Ok(("Cancelled".to_string(), None));
                 }
                 let target = dir.join(&name);
-                fs::create_dir_all(&target).map_err(|source| VCodeError::FileIo {
+                fs::create_dir_all(&target).map_err(|source| NovimError::FileIo {
                     path: target.clone(),
                     source,
                 })?;
@@ -307,7 +307,7 @@ impl ExplorerState {
                     return Ok(("Cancelled".to_string(), None));
                 }
                 let new_path = old_path.parent().unwrap_or(&self.root).join(&name);
-                fs::rename(&old_path, &new_path).map_err(|source| VCodeError::FileIo {
+                fs::rename(&old_path, &new_path).map_err(|source| NovimError::FileIo {
                     path: new_path.clone(),
                     source,
                 })?;
@@ -316,12 +316,12 @@ impl ExplorerState {
             }
             ExplorerPromptKind::ConfirmDelete(path) => {
                 if path.is_dir() {
-                    fs::remove_dir_all(&path).map_err(|source| VCodeError::FileIo {
+                    fs::remove_dir_all(&path).map_err(|source| NovimError::FileIo {
                         path: path.clone(),
                         source,
                     })?;
                 } else {
-                    fs::remove_file(&path).map_err(|source| VCodeError::FileIo {
+                    fs::remove_file(&path).map_err(|source| NovimError::FileIo {
                         path: path.clone(),
                         source,
                     })?;

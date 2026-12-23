@@ -134,7 +134,7 @@ pub fn build_initialize_request(id: u64, root_path: &Path) -> Value {
         "method": "initialize",
         "params": {
             "processId": std::process::id(),
-            "clientInfo": { "name": "vcode", "version": env!("CARGO_PKG_VERSION") },
+            "clientInfo": { "name": "novim", "version": env!("CARGO_PKG_VERSION") },
             "rootUri": root_uri,
             "workspaceFolders": [{ "uri": root_uri, "name": root_name }],
             "capabilities": {

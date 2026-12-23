@@ -23,6 +23,6 @@
     <rect x="66" y="30" width="32" height="32" rx="5" fill="#FFFFFF"/>
   </g>
 
-  <text x="118" y="59" fill="#E6ECFF" font-family="'JetBrains Mono', 'Hack', 'DejaVu Sans Mono', monospace" font-size="42" font-weight="700" letter-spacing="-1">vcode</text>
+  <text x="118" y="59" fill="#E6ECFF" font-family="'JetBrains Mono', 'Hack', 'DejaVu Sans Mono', monospace" font-size="42" font-weight="700" letter-spacing="-1">novim</text>
   <text x="120" y="83" fill="#7AA2F7" font-family="'Inter', 'DejaVu Sans', sans-serif" font-size="11.5" font-weight="600" letter-spacing="1.1">TERMINAL IDE · FULLSTACK &amp; BLOCKCHAIN</text>
 </svg>
