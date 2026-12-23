@@ -83,7 +83,13 @@ Measured with the built-in release stress suite (`cargo test --release bench_nim
 
 ## Installation
 
-Requires Rust 1.85+ (Rust 2024 edition).
+### Quick Install (Linux x86_64, no Rust required)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/victoraranguren/nimodo/main/install.sh | sh
+```
+
+### Via Cargo (Linux / macOS, requires Rust 1.85+)
 
 ```bash
 cargo install --git https://github.com/victoraranguren/nimodo
