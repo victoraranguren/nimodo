@@ -101,6 +101,30 @@ impl CommandPaletteState {
                 Action::ToggleErrorLens,
             ),
             cmd(
+                "LSP",
+                "Trigger Autocomplete Suggestions",
+                "Ctrl+Space",
+                Action::TriggerCompletion,
+            ),
+            cmd(
+                "LSP",
+                "Go to Definition",
+                "F12 / Ctrl+Click",
+                Action::GoToDefinition,
+            ),
+            cmd(
+                "LSP",
+                "Show Hover Documentation",
+                "F3 / Alt+H",
+                Action::ShowHover,
+            ),
+            cmd(
+                "LSP",
+                "Jump Back to Previous Location",
+                "Alt+Backspace",
+                Action::JumpBack,
+            ),
+            cmd(
                 "Explorer",
                 "Create New File in Explorer",
                 "",

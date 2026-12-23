@@ -27,6 +27,8 @@ use crate::features::extensions::{ExtensionsState, load_vscode_theme_file};
 use crate::features::git::{GitState, compute_line_diffs};
 use crate::features::integrated_terminal::IntegratedTerminal;
 use crate::features::integrated_terminal::view::render_terminal;
+use crate::features::lsp::view::{render_completion_popup, render_hover_popup};
+use crate::features::lsp::{LspManager, LspUiEvent, extract_identifier_prefix};
 use crate::features::quick_open::QuickOpenState;
 use crate::features::quick_open::view::render_quick_open;
 use crate::features::status_bar::view::{StatusBarGeometry, render_status_bar};
@@ -74,6 +76,7 @@ pub struct App {
     pub extensions: ExtensionsState,
     pub blockchain: BlockchainState,
     pub diagnostics: DiagnosticsState,
+    pub lsp: LspManager,
     pub terminal: IntegratedTerminal,
     pub bottom_panel: BottomPanelMode,
     pub bottom_area: Rect,
@@ -143,6 +146,7 @@ impl App {
             extensions,
             blockchain,
             diagnostics: DiagnosticsState::new(),
+            lsp: LspManager::new(),
             terminal: IntegratedTerminal::new(),
             bottom_panel: BottomPanelMode::Hidden,
             bottom_area: Rect::default(),
@@ -169,6 +173,31 @@ impl App {
 
     pub fn poll_background_dirty(&mut self) -> bool {
         let mut dirty = self.terminal.take_dirty();
+
+        if self.lsp.take_dirty() {
+            dirty = true;
+            let events = self.lsp.poll(self.editor.active_doc());
+            for ev in events {
+                match ev {
+                    LspUiEvent::ServerReady(name) => {
+                        self.status
+                            .notify(format!("LSP connected: {name} ✓"), ToastKind::Success);
+                    }
+                    LspUiEvent::DiagnosticsUpdated(path, diags) => {
+                        self.diagnostics.merge_lsp_diagnostics(path, diags);
+                    }
+                    LspUiEvent::GoToLocation(path, line, col) => {
+                        self.open_file(&path, Some(line + 1));
+                        if let Some(doc) = self.editor.active_doc_mut() {
+                            doc.cursor.col = col.min(doc.line_len(doc.cursor.line));
+                        }
+                    }
+                    LspUiEvent::Notice(msg) => {
+                        self.status.notify(msg, ToastKind::Info);
+                    }
+                }
+            }
+        }
 
         if self.diagnostics.take_dirty() {
             dirty = true;
@@ -373,7 +402,10 @@ impl App {
             }
         }
 
-        // Status bar (with clickable mode & diagnostics pills).
+        // Status bar (with clickable mode, diagnostics, & active LSP pills).
+        let active_lsp = self
+            .lsp
+            .active_server_label(self.editor.active_doc().and_then(|d| d.path.as_deref()));
         self.status_geom = render_status_bar(
             frame,
             status_area,
@@ -382,11 +414,24 @@ impl App {
             &self.git,
             self.diagnostics.counts(),
             self.diagnostics.running,
+            active_lsp,
             self.blockchain.mode,
             self.focus.label(),
             &theme,
             self.icon_mode,
         );
+
+        // LSP floating completion / hover popups anchored right next to editor cursor.
+        if !modal_open
+            && self.focus == Focus::Editor
+            && let Some(editor_cur) = cursor_target
+        {
+            if let Some(popup) = &mut self.lsp.completion {
+                render_completion_popup(frame, root_area, editor_cur, popup, &theme);
+            } else if let Some(hover) = &self.lsp.hover {
+                render_hover_popup(frame, root_area, editor_cur, hover, &theme);
+            }
+        }
 
         // Floating modals render on top and capture cursor.
         if self.blockchain.modal_open {
@@ -523,6 +568,22 @@ impl App {
 
         // 3. Inline Find / Replace bar.
         if self.editor.find.open && self.focus == Focus::Editor && self.handle_find_bar_key(key) {
+            return;
+        }
+
+        // 3b. LSP Completion or Hover popups in Editor.
+        if self.focus == Focus::Editor && self.lsp.hover.is_some() {
+            if key.code == KeyCode::Esc {
+                self.lsp.hover = None;
+                return;
+            }
+            // Dismiss hover popup on any other key and fall through.
+            self.lsp.hover = None;
+        }
+        if self.focus == Focus::Editor
+            && self.lsp.completion.is_some()
+            && self.handle_completion_popup_key(key)
+        {
             return;
         }
 
@@ -1025,14 +1086,21 @@ impl App {
                     }
                 }
 
-                // 6. Editor code canvas click.
+                // 6. Editor code canvas click (Ctrl+Click = LSP Go to Definition!).
                 if contains_point(self.editor.geometry.text_area, col, row) {
                     self.focus = Focus::Editor;
+                    self.lsp.close_popups();
                     let click_count = self.record_click(col, row);
                     let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                    let ctrl = mouse.modifiers.contains(KeyModifiers::CONTROL);
                     let (target_line, target_col) = self.screen_to_doc_pos(col, row);
 
                     if let Some(doc) = self.editor.active_doc_mut() {
+                        if ctrl {
+                            doc.set_cursor_from_click(target_line, target_col, false);
+                            self.dispatch(Action::GoToDefinition);
+                            return;
+                        }
                         match click_count {
                             2 => {
                                 doc.set_cursor_from_click(target_line, target_col, false);
@@ -1276,6 +1344,41 @@ impl App {
                 self.status
                     .notify("Running linters in background...", ToastKind::Info);
             }
+            Action::TriggerCompletion => {
+                if let Some(doc) = self.editor.active_doc() {
+                    self.lsp.request_completion(&self.workspace_root, doc);
+                }
+            }
+            Action::ShowHover => {
+                if let Some(doc) = self.editor.active_doc()
+                    && !self.lsp.request_hover(&self.workspace_root, doc)
+                {
+                    self.status.notify(
+                        "No LSP server running for this language (install via Ctrl+Shift+X)",
+                        ToastKind::Info,
+                    );
+                }
+            }
+            Action::GoToDefinition => {
+                if let Some(doc) = self.editor.active_doc()
+                    && !self.lsp.request_definition(&self.workspace_root, doc)
+                {
+                    self.status.notify(
+                        "No LSP server running for this language (install via Ctrl+Shift+X)",
+                        ToastKind::Info,
+                    );
+                }
+            }
+            Action::JumpBack => {
+                if let Some((path, line, col)) = self.lsp.pop_jump_back() {
+                    self.open_file(&path, Some(line + 1));
+                    if let Some(doc) = self.editor.active_doc_mut() {
+                        doc.cursor.col = col.min(doc.line_len(doc.cursor.line));
+                    }
+                } else {
+                    self.status.notify("Jump history is empty", ToastKind::Info);
+                }
+            }
             Action::NewExplorerFile => {
                 self.explorer.visible = true;
                 self.focus = Focus::Explorer;
@@ -1354,6 +1457,9 @@ impl App {
                     self.git = GitState::refresh(&self.workspace_root);
                     self.refresh_active_doc_git_diffs();
                     self.explorer.refresh();
+                    if let Some(doc) = self.editor.active_doc() {
+                        self.lsp.notify_save(doc);
+                    }
                     if self.config.lint_on_save {
                         if self.blockchain.is_web3() {
                             self.blockchain.analyze_workspace(&self.workspace_root);
@@ -1471,6 +1577,91 @@ impl App {
         }
     }
 
+    fn handle_completion_popup_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        match key.code {
+            KeyCode::Esc => {
+                self.lsp.completion = None;
+                true
+            }
+            KeyCode::Up => {
+                if let Some(p) = &mut self.lsp.completion {
+                    p.move_up();
+                }
+                true
+            }
+            KeyCode::Down => {
+                if let Some(p) = &mut self.lsp.completion {
+                    p.move_down();
+                }
+                true
+            }
+            KeyCode::Enter | KeyCode::Tab => {
+                let accepted = self.lsp.completion.take().and_then(|p| {
+                    p.selected_candidate()
+                        .map(|c| (p.anchor_line, p.prefix_start_col, c.insert_text.clone()))
+                });
+                if let Some((line, start_col, insert_text)) = accepted
+                    && let Some(doc) = self.editor.active_doc_mut()
+                {
+                    let end_col = doc.cursor.col.max(start_col);
+                    doc.replace_span(line, start_col, end_col, &insert_text);
+                    if let Some(doc_ref) = self.editor.active_doc() {
+                        self.lsp.notify_change(doc_ref);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(doc) = self.editor.active_doc_mut() {
+                    doc.backspace();
+                }
+                if let Some(doc) = self.editor.active_doc() {
+                    let (start_col, prefix) = extract_identifier_prefix(doc);
+                    if let Some(p) = &mut self.lsp.completion {
+                        if doc.cursor.line != p.anchor_line || doc.cursor.col < p.prefix_start_col {
+                            self.lsp.completion = None;
+                        } else {
+                            p.prefix_start_col = start_col;
+                            p.filter_query = prefix;
+                            p.refilter();
+                            if p.filtered.is_empty() {
+                                self.lsp.completion = None;
+                            }
+                        }
+                    }
+                    self.lsp.notify_change(doc);
+                }
+                true
+            }
+            KeyCode::Char(c) if !ctrl && !alt && (c.is_alphanumeric() || c == '_') => {
+                if let Some(doc) = self.editor.active_doc_mut() {
+                    doc.insert_char(c);
+                }
+                if let Some(doc) = self.editor.active_doc() {
+                    let (_, prefix) = extract_identifier_prefix(doc);
+                    if let Some(p) = &mut self.lsp.completion {
+                        p.filter_query = prefix;
+                        p.refilter();
+                        if p.filtered.is_empty() {
+                            self.lsp.completion = None;
+                        }
+                    }
+                    self.lsp.notify_change(doc);
+                }
+                true
+            }
+            _ => {
+                self.lsp.completion = None;
+                false
+            }
+        }
+    }
+
     fn apply_editor_action(&mut self, action: Action) {
         let page_lines = self
             .editor
@@ -1479,6 +1670,29 @@ impl App {
             .height
             .saturating_sub(2)
             .max(10) as usize;
+        let is_edit = matches!(
+            action,
+            Action::InsertChar(_)
+                | Action::InsertNewline
+                | Action::Backspace
+                | Action::Delete
+                | Action::DeleteWordBack
+                | Action::DeleteWordForward
+                | Action::Indent
+                | Action::Outdent
+                | Action::ToggleComment
+                | Action::MoveLineUp
+                | Action::MoveLineDown
+                | Action::DuplicateLineDown
+                | Action::DeleteLine
+                | Action::Undo
+                | Action::Redo
+        );
+        let typed_char = match action {
+            Action::InsertChar(ch) => Some(ch),
+            _ => None,
+        };
+
         let Some(doc) = self.editor.active_doc_mut() else {
             return;
         };
@@ -1524,6 +1738,24 @@ impl App {
             }
             _ => {}
         }
+
+        if is_edit && let Some(doc_ref) = self.editor.active_doc() {
+            self.lsp.notify_change(doc_ref);
+
+            // Auto-trigger LSP completions on member/path operators (`.` or `::`) when LSP is active.
+            if self
+                .lsp
+                .active_server_label(doc_ref.path.as_deref())
+                .is_some()
+                && let Some(ch) = typed_char
+            {
+                let line = doc_ref.line_string(doc_ref.cursor.line);
+                let before: String = line.chars().take(doc_ref.cursor.col).collect();
+                if ch == '.' || (ch == ':' && before.ends_with("::")) {
+                    self.lsp.request_completion(&self.workspace_root, doc_ref);
+                }
+            }
+        }
     }
 
     fn open_file(&mut self, path: &Path, jump_line: Option<usize>) {
@@ -1535,6 +1767,10 @@ impl App {
                         doc.goto_line(ln);
                     }
                     doc.git_diffs = compute_line_diffs(path);
+                }
+                if let Some(doc_ref) = self.editor.active_doc() {
+                    self.lsp
+                        .ensure_document_opened(&self.workspace_root, doc_ref);
                 }
                 if self.config.lint_on_save && path.exists() {
                     if self.blockchain.is_web3() {
@@ -1720,5 +1956,43 @@ mod tests {
             after_key <= 5,
             "typing/navigating should bring viewport back to cursor"
         );
+    }
+
+    #[test]
+    fn lsp_completion_popup_filters_accepts_and_renders() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::TokyoNight),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.dispatch(Action::NewFile);
+        app.handle_event(Event::Paste(
+            "fn calculate_rent() {}\nfn main() {\n    calc".to_string(),
+        ));
+
+        app.dispatch(Action::TriggerCompletion);
+        assert!(app.lsp.completion.is_some());
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal
+            .draw(|f| app.render(f))
+            .expect("completion popup draw");
+
+        // Accept first suggestion (`calculate_rent`) via Enter.
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.lsp.completion.is_none());
+        let line = app
+            .editor
+            .active_doc()
+            .map(|d| d.line_string(2))
+            .unwrap_or_default();
+        assert_eq!(line, "    calculate_rent");
     }
 }

@@ -658,6 +658,30 @@ fn infer_linter_hook(id: &str, display_name: &str) -> (Option<String>, Option<St
 fn curated_extensions() -> Vec<MarketplaceExtension> {
     vec![
         MarketplaceExtension {
+            id: "vtsls.typescript-lsp".to_string(),
+            namespace: "vtsls".to_string(),
+            name: "typescript-lsp".to_string(),
+            display_name: "TypeScript / Next.js LSP Server (via Bun)".to_string(),
+            description: "Installs `typescript-language-server` via Bun for live autocomplete (Ctrl+Space), hover docs (F3), and Go to Definition (F12) on TS, TSX, JS & Next.js.".to_string(),
+            version: "latest".to_string(),
+            download_url: None,
+            bun_package: Some("typescript-language-server".to_string()),
+            linter_tag: Some("ts-lsp".to_string()),
+            category: "LSP (Bun)".to_string(),
+        },
+        MarketplaceExtension {
+            id: "NomicFoundation.solidity-lsp".to_string(),
+            namespace: "NomicFoundation".to_string(),
+            name: "solidity-lsp".to_string(),
+            display_name: "Solidity LSP Server — Foundry/Hardhat (via Bun)".to_string(),
+            description: "Installs `@nomicfoundation/solidity-language-server` via Bun for live Solidity autocomplete, hover docs, and Go to Definition.".to_string(),
+            version: "latest".to_string(),
+            download_url: None,
+            bun_package: Some("@nomicfoundation/solidity-language-server".to_string()),
+            linter_tag: Some("solidity-lsp".to_string()),
+            category: "LSP (Bun)".to_string(),
+        },
+        MarketplaceExtension {
             id: "oxc.oxc-vscode".to_string(),
             namespace: "oxc".to_string(),
             name: "oxc-vscode".to_string(),

@@ -25,6 +25,10 @@ Many engineers love the speed and look of terminal editors like Neovim (Telescop
 - **100% Modeless Editing**: open a file and start typing immediately.
 - **Native VS Code Shortcuts & Mouse**: `Ctrl+S`, `Ctrl+C/X/V` (X11/Wayland + OSC 52), `Ctrl+Z/Y`, `Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+Shift+F`, `Ctrl+B`, `Ctrl+F/H`, `Ctrl+/`, `Alt+Up/Down`, free mouse-wheel scrolling with vertical scrollbar, drag-to-select, double/triple-click, middle-click close tabs, and always-visible `[× Quit]` / `⏻` controls.
 - **Full VS Code Theme Compatibility**: loads both UI `colors` and syntax `tokenColors` (including `"include"` inheritance) from Open VSX (`Ctrl+Shift+X`) and auto-discovers themes installed in `~/.vscode/extensions/`.
+- **Native LSP Client (`rust-analyzer`, `vtsls`/`typescript-language-server`, `gopls`, `solidity-language-server`, `pyright`)**:
+  - Live **Autocomplete (`Ctrl+Space` + auto-trigger on `.` / `::`)** with kind badges, type signatures, and buffer fallback.
+  - **Go to Definition (`F12` or `Ctrl+Click`)** + **Jump Back (`Alt+Backspace` / `Ctrl+-`)**.
+  - **Hover Documentation (`F3` / `Alt+H`)** and real-time `publishDiagnostics` merged straight into Error Lens and `PROBLEMS`.
 - **Fast Background Linters + Error Lens + Problems Panel (`Ctrl+Shift+M`)**:
   - **TypeScript / JS / React / Next.js**: powered by **Bun** (`oxlint`, `biome`, `tsc --noEmit`, `eslint`, and instant `bun build` syntax checking).
   - **Rust**: `cargo check` and `cargo clippy --message-format=json`.
@@ -96,7 +100,11 @@ vcode audit . --ci
 |---|---|
 | `Ctrl+P` | Quick Open File (fuzzy + live syntax preview) |
 | `Ctrl+Shift+P` / `F1` | Command Palette (commands, built-in & VS Code/Open VSX themes) |
-| `Ctrl+Shift+X` | Open VSX Extensions Marketplace & Bun Linter Installer |
+| `Ctrl+Space` | LSP Autocomplete (also auto-triggers on `.` and `::`) |
+| `F12` / `Ctrl+Click` | LSP Go to Definition |
+| `F3` / `Alt+H` | LSP Hover Documentation |
+| `Alt+Backspace` / `Ctrl+-` | Jump Back to Previous Location |
+| `Ctrl+Shift+X` | Open VSX Extensions Marketplace & Bun LSP/Linter Installer |
 | `Ctrl+Shift+M` | Toggle `PROBLEMS` Diagnostics Panel |
 | `Alt+B` | Toggle Standard / Blockchain Mode |
 | `Ctrl+Shift+B` | Open Blockchain Security, Rent & Storage Slot Inspector |
@@ -126,9 +134,9 @@ vcode audit . --ci
 `vcode` follows **Screaming Architecture** (`src/core`, `src/features`, `src/shared`). See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 **Open Source Roadmap:**
-- Native LSP client (`rust-analyzer`, `vtsls`, `gopls`, `solidity-language-server`) for autocomplete, hover docs & go-to-definition
 - Vertical editor splits & multi-cursor editing
 - Interactive PDA / ABI decoder & on-chain account diff viewer (Foundry & Solana/Surfpool)
+- Code actions (`Ctrl+.`) & rename symbol (`F2`) via LSP
 
 ---
 

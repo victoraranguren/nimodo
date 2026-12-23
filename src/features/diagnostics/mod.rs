@@ -169,4 +169,27 @@ impl DiagnosticsState {
     pub fn selected_item(&self) -> Option<&Diagnostic> {
         self.items.get(self.selected)
     }
+
+    /// Merges live `textDocument/publishDiagnostics` pushed by an LSP server for `file_path`
+    /// while preserving Blockchain Mode (`vcode-web3`) security findings intact.
+    pub fn merge_lsp_diagnostics(&mut self, file_path: PathBuf, new_diags: Vec<Diagnostic>) {
+        let canonical = file_path
+            .canonicalize()
+            .unwrap_or_else(|_| file_path.clone());
+        self.items.retain(|d| {
+            let dp = d.path.canonicalize().unwrap_or_else(|_| d.path.clone());
+            dp != canonical || d.source.starts_with("vcode-web3")
+        });
+        self.items.extend(new_diags);
+        self.items.sort_by(|a, b| {
+            a.severity
+                .cmp(&b.severity)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.col.cmp(&b.col))
+        });
+        if self.selected >= self.items.len() {
+            self.selected = self.items.len().saturating_sub(1);
+        }
+    }
 }

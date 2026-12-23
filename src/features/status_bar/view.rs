@@ -28,6 +28,7 @@ pub fn render_status_bar(
     git: &GitState,
     diag_counts: (usize, usize),
     linting: bool,
+    lsp_server: Option<&str>,
     mode: WorkbenchMode,
     focus_label: &str,
     theme: &Theme,
@@ -165,6 +166,18 @@ pub fn render_status_bar(
             Style::default()
                 .fg(theme.fg)
                 .bg(theme.bg_status_secondary)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if let Some(srv) = lsp_server {
+        let lsp_txt = format!(" ● LSP:{srv} ");
+        right_len += lsp_txt.chars().count();
+        right_spans.push(Span::styled(
+            lsp_txt,
+            Style::default()
+                .fg(theme.git_added)
+                .bg(theme.bg_status_bar)
                 .add_modifier(Modifier::BOLD),
         ));
     }

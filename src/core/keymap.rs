@@ -72,6 +72,26 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
         category: "Diagnostics",
     },
     ShortcutEntry {
+        keys: "Ctrl+Space",
+        label: "LSP Autocomplete Suggestions",
+        category: "LSP",
+    },
+    ShortcutEntry {
+        keys: "F12 / Ctrl+Click",
+        label: "LSP Go to Definition",
+        category: "LSP",
+    },
+    ShortcutEntry {
+        keys: "F3 / Alt+H",
+        label: "LSP Hover Documentation",
+        category: "LSP",
+    },
+    ShortcutEntry {
+        keys: "Alt+Backspace",
+        label: "Jump Back to Previous Location",
+        category: "LSP",
+    },
+    ShortcutEntry {
         keys: "Ctrl+S",
         label: "Save Current File",
         category: "File",
@@ -163,9 +183,12 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
     match event.code {
         KeyCode::F(1) => return Some(Action::OpenCommandPalette),
         KeyCode::F(2) => return Some(Action::OpenShortcutsHelp),
+        KeyCode::F(3) => return Some(Action::ShowHover),
         KeyCode::F(4) if alt => return Some(Action::Quit),
         KeyCode::F(5) => return Some(Action::RefreshExplorer),
         KeyCode::F(6) => return Some(Action::RunLinter),
+        KeyCode::F(12) => return Some(Action::GoToDefinition),
+        KeyCode::Null => return Some(Action::TriggerCompletion),
         _ => {}
     }
 
@@ -209,12 +232,9 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('h') => return Some(Action::OpenReplace),
             KeyCode::Char('g') => return Some(Action::OpenGoToLine),
             KeyCode::Char('b') => return Some(Action::ToggleSidebar),
-            KeyCode::Char('`') | KeyCode::Char('j') | KeyCode::Char(' ') => {
-                // Ctrl+` or Ctrl+J toggles integrated terminal (Ctrl+` is encoded as Ctrl+Space or NUL in some terminals)
-                if event.code != KeyCode::Char(' ') {
-                    return Some(Action::ToggleTerminal);
-                }
-            }
+            KeyCode::Char('`') | KeyCode::Char('j') => return Some(Action::ToggleTerminal),
+            KeyCode::Char(' ') => return Some(Action::TriggerCompletion),
+            KeyCode::Char('-') => return Some(Action::JumpBack),
             KeyCode::Char('s') => return Some(Action::Save),
             KeyCode::Char('q') => return Some(Action::Quit),
             KeyCode::Char('n') => return Some(Action::NewFile),
@@ -251,6 +271,8 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Down => return Some(Action::MoveLineDown),
             KeyCode::Left => return Some(Action::PrevTab),
             KeyCode::Right => return Some(Action::NextTab),
+            KeyCode::Backspace => return Some(Action::JumpBack),
+            KeyCode::Char('h') | KeyCode::Char('H') => return Some(Action::ShowHover),
             KeyCode::Char('z') | KeyCode::Char('Z') => return Some(Action::ToggleWordWrap),
             KeyCode::Char('b') | KeyCode::Char('B') => return Some(Action::ToggleBlockchainMode),
             KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::NextTheme),
