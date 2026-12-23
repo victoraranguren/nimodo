@@ -77,6 +77,8 @@ pub struct App {
     pub icon_mode: IconMode,
     pub active_icon_theme: Option<VsCodeIconTheme>,
     pub zoom_level: i8,
+    pub terminal_zoom_level: i8,
+    applied_zoom_level: i8,
     pub editor: EditorState,
     pub explorer: ExplorerState,
     pub quick_open: QuickOpenState,
@@ -139,6 +141,10 @@ impl App {
             VsCodeIconTheme::load(p, label)
         });
         let zoom_level = clamp_zoom(config.zoom_level);
+        let terminal_zoom_level = clamp_zoom(config.terminal_zoom_level);
+        if zoom_level != 0 {
+            apply_terminal_zoom(zoom_level);
+        }
         let mut palette = CommandPaletteState::new();
         palette.sync_custom_themes(
             &extensions.installed_themes,
@@ -162,6 +168,8 @@ impl App {
             icon_mode,
             active_icon_theme,
             zoom_level,
+            terminal_zoom_level,
+            applied_zoom_level: zoom_level,
             editor,
             explorer,
             quick_open: QuickOpenState::new(),
@@ -425,6 +433,7 @@ impl App {
                     &mut self.terminal,
                     &theme,
                     self.focus == Focus::Terminal && !modal_open,
+                    self.terminal_zoom_level,
                 ),
                 BottomPanelMode::Problems => {
                     render_problems_panel(
@@ -474,6 +483,11 @@ impl App {
         let active_lsp = self
             .lsp
             .active_server_label(self.editor.active_doc().and_then(|d| d.path.as_deref()));
+        let (status_zoom, status_zoom_scope) = if self.focus == Focus::Terminal {
+            (self.terminal_zoom_level, "TERM")
+        } else {
+            (self.zoom_level, "ED")
+        };
         self.status_geom = render_status_bar(
             frame,
             status_area,
@@ -483,7 +497,8 @@ impl App {
             self.diagnostics.counts(),
             self.diagnostics.running,
             active_lsp,
-            self.zoom_level,
+            status_zoom,
+            status_zoom_scope,
             self.blockchain.mode,
             self.focus.label(),
             &theme,
@@ -549,6 +564,7 @@ impl App {
             Event::Resize(_, _) => {}
             _ => {}
         }
+        self.sync_focus_zoom();
     }
 
     fn handle_paste(&mut self, text: &str) {
@@ -746,6 +762,18 @@ impl App {
             }
             if ctrl && matches!(key.code, KeyCode::Char('`') | KeyCode::Char('j')) {
                 self.dispatch(Action::ToggleTerminal);
+                return;
+            }
+            if ctrl && !alt && matches!(key.code, KeyCode::Char('=' | '+')) {
+                self.set_terminal_zoom_level(self.terminal_zoom_level.saturating_add(1));
+                return;
+            }
+            if ctrl && !alt && matches!(key.code, KeyCode::Char('-' | '_')) {
+                self.set_terminal_zoom_level(self.terminal_zoom_level.saturating_sub(1));
+                return;
+            }
+            if ctrl && !alt && matches!(key.code, KeyCode::Char('0')) {
+                self.set_terminal_zoom_level(0);
                 return;
             }
             if alt && matches!(key.code, KeyCode::Char('n' | 'N')) {
@@ -1206,15 +1234,33 @@ impl App {
         let col = mouse.column;
         let row = mouse.row;
 
-        // Global VS Code Ctrl + Mouse Wheel Zoom In / Zoom Out!
+        // Target-aware VS Code Ctrl + Mouse Wheel Zoom (independent for Editor vs Terminal!).
         if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+            let over_terminal = self.bottom_panel == BottomPanelMode::Terminal
+                && contains_point(self.bottom_area, col, row);
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
-                    self.dispatch(Action::ZoomIn);
+                    if over_terminal {
+                        self.focus = Focus::Terminal;
+                        self.set_terminal_zoom_level(self.terminal_zoom_level.saturating_add(1));
+                    } else {
+                        if self.focus == Focus::Terminal {
+                            self.focus = Focus::Editor;
+                        }
+                        self.set_editor_zoom_level(self.zoom_level.saturating_add(1));
+                    }
                     return;
                 }
                 MouseEventKind::ScrollDown => {
-                    self.dispatch(Action::ZoomOut);
+                    if over_terminal {
+                        self.focus = Focus::Terminal;
+                        self.set_terminal_zoom_level(self.terminal_zoom_level.saturating_sub(1));
+                    } else {
+                        if self.focus == Focus::Terminal {
+                            self.focus = Focus::Editor;
+                        }
+                        self.set_editor_zoom_level(self.zoom_level.saturating_sub(1));
+                    }
                     return;
                 }
                 _ => {}
@@ -1432,6 +1478,10 @@ impl App {
                             self.focus = Focus::Terminal;
                             if contains_point(self.terminal.geometry.copy_btn_rect, col, row) {
                                 self.copy_terminal_selection();
+                                return;
+                            }
+                            if contains_point(self.terminal.geometry.zoom_btn_rect, col, row) {
+                                self.set_terminal_zoom_level(0);
                                 return;
                             }
                             if contains_point(self.terminal.geometry.new_btn_rect, col, row) {
@@ -2077,9 +2127,27 @@ impl App {
                     ToastKind::Info,
                 );
             }
-            Action::ZoomIn => self.set_zoom_level(self.zoom_level.saturating_add(1)),
-            Action::ZoomOut => self.set_zoom_level(self.zoom_level.saturating_sub(1)),
-            Action::ZoomReset => self.set_zoom_level(0),
+            Action::ZoomIn => {
+                if self.focus == Focus::Terminal {
+                    self.set_terminal_zoom_level(self.terminal_zoom_level.saturating_add(1));
+                } else {
+                    self.set_editor_zoom_level(self.zoom_level.saturating_add(1));
+                }
+            }
+            Action::ZoomOut => {
+                if self.focus == Focus::Terminal {
+                    self.set_terminal_zoom_level(self.terminal_zoom_level.saturating_sub(1));
+                } else {
+                    self.set_editor_zoom_level(self.zoom_level.saturating_sub(1));
+                }
+            }
+            Action::ZoomReset => {
+                if self.focus == Focus::Terminal {
+                    self.set_terminal_zoom_level(0);
+                } else {
+                    self.set_editor_zoom_level(0);
+                }
+            }
             Action::ApplyIconTheme(opt) => self.apply_icon_theme(opt),
             Action::NextTheme => {
                 self.theme_id = self.theme_id.next();
@@ -2355,15 +2423,46 @@ impl App {
         }
     }
 
-    fn set_zoom_level(&mut self, target: i8) {
+    pub fn effective_zoom_level(&self) -> i8 {
+        if self.focus == Focus::Terminal {
+            self.terminal_zoom_level
+        } else {
+            self.zoom_level
+        }
+    }
+
+    fn sync_focus_zoom(&mut self) {
+        let target = self.effective_zoom_level();
+        if target != self.applied_zoom_level {
+            self.applied_zoom_level = target;
+            apply_terminal_zoom(target);
+        }
+    }
+
+    fn set_editor_zoom_level(&mut self, target: i8) {
         let clamped = clamp_zoom(target);
         self.zoom_level = clamped;
         self.config.zoom_level = clamped;
         self.config.save();
+        self.applied_zoom_level = clamped;
         let backend = apply_terminal_zoom(clamped);
         let pct = zoom_percent(clamped);
         self.status
-            .notify(format!("Zoom: {pct}% ({backend})"), ToastKind::Info);
+            .notify(format!("Editor zoom: {pct}% ({backend})"), ToastKind::Info);
+    }
+
+    fn set_terminal_zoom_level(&mut self, target: i8) {
+        let clamped = clamp_zoom(target);
+        self.terminal_zoom_level = clamped;
+        self.config.terminal_zoom_level = clamped;
+        self.config.save();
+        self.applied_zoom_level = clamped;
+        let backend = apply_terminal_zoom(clamped);
+        let pct = zoom_percent(clamped);
+        self.status.notify(
+            format!("Terminal zoom: {pct}% ({backend})"),
+            ToastKind::Info,
+        );
     }
 
     fn jump_git_hunk(&mut self, forward: bool) {
@@ -2681,6 +2780,14 @@ impl App {
             && let Some(path) = doc.path.clone()
         {
             doc.git_diffs = compute_line_diffs(&path);
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.applied_zoom_level != 0 {
+            apply_terminal_zoom(0);
         }
     }
 }
@@ -3238,13 +3345,56 @@ mod tests {
         }));
         assert_eq!(app.zoom_level, 0);
 
-        // Ctrl + ScrollDown zooms out.
+        // Ctrl + ScrollDown zooms out Editor.
         app.handle_event(Event::Mouse(MouseEvent {
             kind: MouseEventKind::ScrollDown,
             column: 60,
             row: 15,
             modifiers: KeyModifiers::CONTROL,
         }));
+        assert_eq!(app.zoom_level, -1);
+        assert_eq!(app.terminal_zoom_level, 0);
+
+        // Open Terminal dock and Ctrl + ScrollDown over it -> adjusts ONLY terminal_zoom_level!
+        app.bottom_panel = BottomPanelMode::Terminal;
+        app.terminal.visible = true;
+        terminal.draw(|f| app.render(f)).expect("term open draw");
+        let term_mid_x = app.bottom_area.x + app.bottom_area.width / 2;
+        let term_mid_y = app.bottom_area.y + app.bottom_area.height / 2;
+
+        for _ in 0..2 {
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: term_mid_x,
+                row: term_mid_y,
+                modifiers: KeyModifiers::CONTROL,
+            }));
+        }
+        assert_eq!(app.focus, Focus::Terminal);
+        assert_eq!(app.terminal_zoom_level, -2);
+        assert_eq!(app.zoom_level, -1);
+        assert_eq!(app.effective_zoom_level(), -2);
+        assert_eq!(app.applied_zoom_level, -2);
+
+        // Pressing Esc returns focus to Editor and automatically syncs applied zoom back to Editor (-1)!
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::Editor);
+        assert_eq!(app.effective_zoom_level(), -1);
+        assert_eq!(app.applied_zoom_level, -1);
+
+        // Terminal header shows clickable zoom pill; clicking it resets ONLY terminal_zoom_level to 0!
+        terminal
+            .draw(|f| app.render(f))
+            .expect("term zoom pill draw");
+        let tzr = app.terminal.geometry.zoom_btn_rect;
+        assert!(tzr.width > 0);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tzr.x + 1,
+            row: tzr.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.terminal_zoom_level, 0);
         assert_eq!(app.zoom_level, -1);
     }
 

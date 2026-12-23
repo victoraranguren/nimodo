@@ -20,6 +20,8 @@ pub struct UserConfig {
     pub explorer_width: u16,
     #[serde(default)]
     pub zoom_level: i8,
+    #[serde(default)]
+    pub terminal_zoom_level: i8,
     #[serde(default = "default_true")]
     pub error_lens: bool,
     #[serde(default = "default_true")]
@@ -50,6 +52,7 @@ impl Default for UserConfig {
             icon_theme_path: None,
             explorer_width: default_explorer_width(),
             zoom_level: 0,
+            terminal_zoom_level: 0,
             error_lens: true,
             git_blame: true,
             lint_on_save: true,

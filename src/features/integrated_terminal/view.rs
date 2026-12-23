@@ -5,21 +5,24 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::core::theme::Theme;
+use crate::core::zoom::zoom_percent;
 use crate::features::integrated_terminal::IntegratedTerminal;
 
 /// Renders the VS Code bottom multi-terminal panel with header buttons (`+ New`, `Alias`, `× Kill`),
-/// inline alias rename bar, active PTY screen, and right-hand terminal sessions list.
+/// optional `[Copy]` / `[Zoom%]` pills, inline alias rename bar, active PTY screen, and sessions list.
 pub fn render_terminal(
     frame: &mut Frame,
     area: Rect,
     term: &mut IntegratedTerminal,
     theme: &Theme,
     focused: bool,
+    terminal_zoom_level: i8,
 ) -> Option<(u16, u16)> {
     term.area = area;
     term.geometry.panel_area = area;
     term.geometry.pty_area = Rect::default();
     term.geometry.copy_btn_rect = Rect::default();
+    term.geometry.zoom_btn_rect = Rect::default();
     term.geometry.session_hits.clear();
     term.geometry.new_btn_rect = Rect::default();
     term.geometry.rename_btn_rect = Rect::default();
@@ -52,7 +55,14 @@ pub fn render_terminal(
     let body_area = rows[1];
 
     // 1. Header bar (either inline Alias rename prompt or VS Code action buttons).
-    let rename_cursor = render_terminal_header(frame, header_area, term, theme, focused);
+    let rename_cursor = render_terminal_header(
+        frame,
+        header_area,
+        term,
+        theme,
+        focused,
+        terminal_zoom_level,
+    );
 
     if let Some(err) = &term.spawn_error {
         frame.render_widget(
@@ -100,6 +110,7 @@ fn render_terminal_header(
     term: &mut IntegratedTerminal,
     theme: &Theme,
     focused: bool,
+    terminal_zoom_level: i8,
 ) -> Option<(u16, u16)> {
     if let Some(input) = &term.rename_input {
         let prefix = " Rename terminal alias: ";
@@ -155,6 +166,8 @@ fn render_terminal_header(
     };
 
     let copy_btn = " ⎘ Copy ";
+    let zoom_btn =
+        (terminal_zoom_level != 0).then(|| format!(" {}% ", zoom_percent(terminal_zoom_level)));
     let new_btn = " + New ";
     let alias_btn = " ✎ Alias ";
     let kill_btn = " × Kill ";
@@ -163,7 +176,11 @@ fn render_terminal_header(
     } else {
         0
     };
+    let zoom_w = zoom_btn
+        .as_ref()
+        .map_or(0, |b| b.chars().count() as u16 + 1);
     let btns_w = copy_w
+        + zoom_w
         + (new_btn.chars().count() + alias_btn.chars().count() + kill_btn.chars().count() + 2)
             as u16;
 
@@ -206,6 +223,23 @@ fn render_terminal_header(
                 copy_rect,
             );
             x += cw + 1;
+        }
+
+        if let Some(zbtn) = zoom_btn {
+            let zw = zbtn.chars().count() as u16;
+            let zoom_rect = Rect::new(x, area.y, zw, 1);
+            term.geometry.zoom_btn_rect = zoom_rect;
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    zbtn,
+                    Style::default()
+                        .fg(theme.accent)
+                        .bg(theme.bg_status_secondary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                zoom_rect,
+            );
+            x += zw + 1;
         }
 
         let nw = new_btn.chars().count() as u16;

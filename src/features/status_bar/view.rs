@@ -34,6 +34,7 @@ pub fn render_status_bar(
     linting: bool,
     lsp_server: Option<&str>,
     zoom_level: i8,
+    zoom_scope: &str,
     mode: WorkbenchMode,
     focus_label: &str,
     theme: &Theme,
@@ -191,7 +192,7 @@ pub fn render_status_bar(
 
     let mut zoom_pill_w = 0u16;
     if zoom_level != 0 {
-        let zoom_txt = format!(" {}% ", zoom_percent(zoom_level));
+        let zoom_txt = format!(" {zoom_scope} {}% ", zoom_percent(zoom_level));
         zoom_pill_w = zoom_txt.chars().count() as u16;
         right_len += zoom_pill_w as usize;
         right_spans.push(Span::styled(

@@ -199,6 +199,7 @@ pub struct TerminalGeometry {
     pub panel_area: Rect,
     pub pty_area: Rect,
     pub copy_btn_rect: Rect,
+    pub zoom_btn_rect: Rect,
     pub new_btn_rect: Rect,
     pub rename_btn_rect: Rect,
     pub kill_btn_rect: Rect,
