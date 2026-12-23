@@ -1,6 +1,6 @@
-# Contributing to novim
+# Contributing to nimodo
 
-Thank you for contributing to **novim**!
+Thank you for contributing to **nimodo**!
 
 ## Architecture (Screaming Architecture + Scope Rule)
 

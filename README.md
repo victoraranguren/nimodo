@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo-wordmark.svg" alt="novim logo" width="440" />
+  <img src="assets/logo-wordmark.svg" alt="nimodo logo" width="440" />
 </p>
 
 <p align="center">
@@ -17,16 +17,16 @@
 
 ---
 
-## Why novim?
+## Why nimodo?
 
 Many engineers love the speed and look of terminal editors like Neovim (Telescope, Neo-tree, GitSigns, Lualine, Error Lens), without wanting to memorize modal Vim keybindings or get stuck in `:wq`.
 
-**novim** delivers authentic VS Code ergonomics straight in your terminal in a single **6.5 MB** static Rust binary, completely free and open source (MIT / Apache-2.0):
+**nimodo** delivers authentic VS Code ergonomics straight in your terminal in a single **6.5 MB** static Rust binary, completely free and open source (MIT / Apache-2.0):
 
 - **100% Modeless Editing**: open a file and start typing immediately.
 - **Native VS Code Editing & Layout**:
   - `Ctrl+S`, `Ctrl+C/X/V` (X11/Wayland + OSC 52), atomic grouped `Ctrl+Z/Y`, **Multi-Cursor (`Ctrl+D`, `Alt+Click`, `Esc`)**, **50/50 Split Editor Panes (`Ctrl+\`, `Alt+\`)**, and **Visual Word Wrap (`Alt+Z`)** with accurate mouse hit-testing.
-  - **Resizable File Explorer Sidebar** (drag the right border `16..=64` cols or `Alt+Shift+←/→`, persisted in `~/.config/novim/config.json`).
+  - **Resizable File Explorer Sidebar** (drag the right border `16..=64` cols or `Alt+Shift+←/→`, persisted in `~/.config/nimodo/config.json`).
   - **Independent Editor & Terminal Zoom** (`Ctrl+Scroll` or `Ctrl+=`/`Ctrl+-`/`Ctrl+0`) with live Alacritty/Kitty font IPC and automatic focus-aware profile switching.
 - **Full VS Code Color & Icon Theme Compatibility**:
   - Loads UI `colors` and syntax `tokenColors` (with `"include"` inheritance) plus VS Code `contributes.iconThemes` (including authentic SVG accent color extraction for **Material Icon Theme**, **vscode-icons**, and **Symbols**).
@@ -45,7 +45,7 @@ Many engineers love the speed and look of terminal editors like Neovim (Telescop
 
 ## Two Modes: Standard and Blockchain
 
-Everything is unlocked and 100% open source. Switch live anytime with **`Alt+B`**, click the status bar mode pill (`STD` / `WEB3`), or launch with `novim --web3 .`.
+Everything is unlocked and 100% open source. Switch live anytime with **`Alt+B`**, click the status bar mode pill (`STD` / `WEB3`), or launch with `nimodo --web3 .`.
 
 | Capability | Standard Mode (`STD`) | Blockchain Mode (`WEB3`) |
 |---|---|---|
@@ -58,13 +58,13 @@ Everything is unlocked and 100% open source. Switch live anytime with **`Alt+B`*
 | Inline Anchor `#[account]` Byte Size & Solana Rent Lens | Off | Active |
 | Inline Solidity Storage Slot Packing & Gas Optimization Lens | Off | Active |
 | Web3 Security & Layout Inspector (`Ctrl+Shift+B`) | On demand | Active |
-| Headless Pre-Audit Export & CI Gate (`novim audit --ci`) | Yes | Yes |
+| Headless Pre-Audit Export & CI Gate (`nimodo audit --ci`) | Yes | Yes |
 
 ---
 
 ## Benchmarks
 
-Measured with the built-in release stress suite (`cargo test --release bench_novim_stress -- --ignored --nocapture`) on an AMD Ryzen 5 8600G (Linux):
+Measured with the built-in release stress suite (`cargo test --release bench_nimodo_stress -- --ignored --nocapture`) on an AMD Ryzen 5 8600G (Linux):
 
 | Workload | Result | Memory |
 |---|---|---|
@@ -85,14 +85,14 @@ Measured with the built-in release stress suite (`cargo test --release bench_nov
 Requires Rust 1.85+ (Rust 2024 edition).
 
 ```bash
-cargo install --git https://github.com/victoraranguren/novim
+cargo install --git https://github.com/victoraranguren/nimodo
 ```
 
 Or build from source:
 
 ```bash
-git clone https://github.com/victoraranguren/novim.git
-cd novim
+git clone https://github.com/victoraranguren/nimodo.git
+cd nimodo
 cargo install --path .
 ```
 
@@ -100,19 +100,19 @@ cargo install --path .
 
 ```bash
 # Open current workspace
-novim .
+nimodo .
 
 # Launch directly in Blockchain Mode (Solana/Anchor + Solidity shield)
-novim --web3 .
+nimodo --web3 .
 
 # Choose a built-in theme or icon set
-novim src/main.rs --theme one-dark
-novim --icons unicode .
+nimodo src/main.rs --theme one-dark
+nimodo --icons unicode .
 
 # Run a headless smart contract security pre-audit report
-novim audit .
-novim audit . --format json
-novim audit . --ci
+nimodo audit .
+nimodo audit . --format json
+nimodo audit . --ci
 ```
 
 ---
@@ -155,7 +155,7 @@ novim audit . --ci
 
 ## Architecture
 
-`novim` follows **Screaming Architecture** (`src/core`, `src/features`, `src/shared`). See [CONTRIBUTING.md](CONTRIBUTING.md).
+`nimodo` follows **Screaming Architecture** (`src/core`, `src/features`, `src/shared`). See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

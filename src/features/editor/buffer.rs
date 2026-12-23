@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use ropey::Rope;
 
-use crate::core::error::NovimError;
+use crate::core::error::NimodoError;
 use crate::features::editor::history::EditHistory;
 use crate::features::git::GitLineDiff;
 
@@ -99,8 +99,8 @@ impl Document {
         }
     }
 
-    pub fn open(id: usize, path: PathBuf) -> Result<Self, NovimError> {
-        let content = fs::read_to_string(&path).map_err(|source| NovimError::FileIo {
+    pub fn open(id: usize, path: PathBuf) -> Result<Self, NimodoError> {
+        let content = fs::read_to_string(&path).map_err(|source| NimodoError::FileIo {
             path: path.clone(),
             source,
         })?;
@@ -133,9 +133,9 @@ impl Document {
         })
     }
 
-    pub fn save(&mut self) -> Result<PathBuf, NovimError> {
+    pub fn save(&mut self) -> Result<PathBuf, NimodoError> {
         let Some(path) = self.path.clone() else {
-            return Err(NovimError::FileIo {
+            return Err(NimodoError::FileIo {
                 path: PathBuf::from(&self.title),
                 source: std::io::Error::other("untitled file has no path"),
             });
@@ -143,17 +143,17 @@ impl Document {
         self.save_as(path)
     }
 
-    pub fn save_as(&mut self, path: PathBuf) -> Result<PathBuf, NovimError> {
+    pub fn save_as(&mut self, path: PathBuf) -> Result<PathBuf, NimodoError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|source| NovimError::FileIo {
+            fs::create_dir_all(parent).map_err(|source| NimodoError::FileIo {
                 path: path.clone(),
                 source,
             })?;
         }
         let text = self.rope.to_string();
-        fs::write(&path, text).map_err(|source| NovimError::FileIo {
+        fs::write(&path, text).map_err(|source| NimodoError::FileIo {
             path: path.clone(),
             source,
         })?;

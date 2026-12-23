@@ -472,7 +472,7 @@ fn render_shortcuts_help(
 
     let block = Block::default()
         .title(Span::styled(
-            " novim Keyboard Shortcuts (100% VS Code — Zero Vim Modes) — Esc to close ",
+            " nimodo Keyboard Shortcuts (100% VS Code — Zero Vim Modes) — Esc to close ",
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -519,7 +519,7 @@ fn render_quit_confirm(frame: &mut Frame, area: Rect, state: &CommandPaletteStat
 
     let block = Block::default()
         .title(Span::styled(
-            " Unsaved Changes — Quit novim? ",
+            " Unsaved Changes — Quit nimodo? ",
             Style::default()
                 .fg(theme.git_modified)
                 .add_modifier(Modifier::BOLD),

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::theme::ThemeId;
 use crate::shared::icons::IconMode;
 
-/// Persisted user configuration saved in `~/.config/novim/config.json`.
+/// Persisted user configuration saved in `~/.config/nimodo/config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
     pub theme: String,
@@ -68,7 +68,7 @@ impl UserConfig {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("novim")
+        base.join("nimodo")
     }
 
     pub fn legacy_config_dir() -> PathBuf {
@@ -92,7 +92,7 @@ impl UserConfig {
         if let Ok(raw) = fs::read_to_string(&path) {
             return serde_json::from_str(&raw).unwrap_or_default();
         }
-        // Seamless migration from legacy `~/.config/vcode/config.json` on first novim launch.
+        // Seamless migration from legacy `~/.config/vcode/config.json` on first nimodo launch.
         let legacy = Self::legacy_config_dir().join("config.json");
         if let Ok(raw) = fs::read_to_string(&legacy) {
             return serde_json::from_str(&raw).unwrap_or_default();

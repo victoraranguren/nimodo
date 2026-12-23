@@ -83,7 +83,7 @@ enum Commands {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "novim",
+    name = "nimodo",
     version,
     about = "VS Code inside your terminal in Rust — zero Vim modes, VS Code color & icon themes, Open VSX, GitLens, multi-session terminal, native LSP, and Standard/Blockchain (Solana + EVM) modes."
 )]
@@ -120,7 +120,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("novim error: {err:#}");
+            eprintln!("nimodo error: {err:#}");
             ExitCode::FAILURE
         }
     }

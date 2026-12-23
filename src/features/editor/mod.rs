@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use ratatui::layout::Rect;
 
-use crate::core::error::NovimError;
+use crate::core::error::NimodoError;
 use crate::features::editor::buffer::Document;
 use crate::features::editor::highlight::SyntaxHighlighter;
 use crate::features::editor::search::FindReplaceState;
@@ -131,7 +131,7 @@ impl EditorState {
         self.active = self.docs.len() - 1;
     }
 
-    pub fn open_file(&mut self, path: &Path) -> Result<bool, NovimError> {
+    pub fn open_file(&mut self, path: &Path) -> Result<bool, NimodoError> {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(existing_idx) = self.docs.iter().position(|d| {
             d.path
@@ -192,9 +192,9 @@ impl EditorState {
         }
     }
 
-    pub fn save_active(&mut self, fallback_dir: &Path) -> Result<PathBuf, NovimError> {
+    pub fn save_active(&mut self, fallback_dir: &Path) -> Result<PathBuf, NimodoError> {
         let Some(doc) = self.active_doc_mut() else {
-            return Err(NovimError::FileIo {
+            return Err(NimodoError::FileIo {
                 path: PathBuf::new(),
                 source: std::io::Error::other("no open file to save"),
             });
@@ -207,7 +207,7 @@ impl EditorState {
         }
     }
 
-    pub fn save_all(&mut self) -> Vec<Result<PathBuf, NovimError>> {
+    pub fn save_all(&mut self) -> Vec<Result<PathBuf, NimodoError>> {
         let mut results = Vec::new();
         for doc in &mut self.docs {
             if doc.is_dirty() && doc.path.is_some() {

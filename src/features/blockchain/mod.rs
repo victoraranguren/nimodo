@@ -81,7 +81,7 @@ impl SecurityFinding {
             line: self.line,
             col: self.col,
             severity: sev,
-            source: format!("novim-web3 ({})", self.chain),
+            source: format!("nimodo-web3 ({})", self.chain),
             code: Some(self.rule_id.clone()),
             message: format!("[{}] {}", self.severity.label(), self.title),
         }
@@ -252,7 +252,7 @@ impl BlockchainState {
     pub fn export_markdown(&self, workspace_root: &Path) -> String {
         let (c, h, m, l) = self.severity_counts();
         let mut md = String::new();
-        md.push_str("# novim Blockchain Pre-Audit Report\n\n");
+        md.push_str("# nimodo Blockchain Pre-Audit Report\n\n");
         md.push_str(&format!(
             "- **Security Grade**: `{}`\n",
             self.security_grade()

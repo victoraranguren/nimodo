@@ -1918,7 +1918,7 @@ impl App {
                 let cur_name = self
                     .active_icon_theme
                     .as_ref()
-                    .map_or("Built-in novim Icons", |it| it.name.as_str())
+                    .map_or("Built-in nimodo Icons", |it| it.name.as_str())
                     .to_string();
                 self.palette.open_icon_theme_picker(&cur_name);
             }
@@ -2105,7 +2105,7 @@ impl App {
                     .notify("Workspace & Git status refreshed", ToastKind::Info);
             }
 
-            // Preferences (persisted in ~/.config/novim/config.json)
+            // Preferences (persisted in ~/.config/nimodo/config.json)
             Action::ToggleWordWrap => {
                 self.editor.word_wrap = !self.editor.word_wrap;
                 let state = if self.editor.word_wrap { "ON" } else { "OFF" };
@@ -2403,7 +2403,7 @@ impl App {
                 self.config.icon_theme_path = None;
                 self.config.save();
                 self.status
-                    .notify("File Icon Theme: Built-in novim Icons", ToastKind::Success);
+                    .notify("File Icon Theme: Built-in nimodo Icons", ToastKind::Success);
             }
             Some((path, label)) => {
                 if let Some(loaded) = VsCodeIconTheme::load(&path, &label) {
@@ -3486,8 +3486,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "stress benchmark: run with `cargo test --release bench_novim_stress -- --ignored --nocapture`"]
-    fn bench_novim_stress() {
+    #[ignore = "stress benchmark: run with `cargo test --release bench_nimodo_stress -- --ignored --nocapture`"]
+    fn bench_nimodo_stress() {
         use crate::shared::fuzzy::fuzzy_match;
         use std::fs;
 
@@ -3508,7 +3508,7 @@ mod tests {
             0.0
         }
 
-        let tmp_root = std::env::temp_dir().join(format!("novim_bench_{}", std::process::id()));
+        let tmp_root = std::env::temp_dir().join(format!("nimodo_bench_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_root);
         fs::create_dir_all(tmp_root.join("contracts")).expect("mkdir contracts");
         fs::create_dir_all(tmp_root.join("programs")).expect("mkdir programs");
@@ -3556,7 +3556,7 @@ mod tests {
             file_paths.push(path);
         }
 
-        println!("\n================ NOVIM REAL BENCHMARK (RELEASE) ================");
+        println!("\n================ NIMODO REAL BENCHMARK (RELEASE) ================");
         let rss_before_app = read_proc_kb("VmRSS:");
 
         // 1. Cold Workbench boot (App::new + initial frame).

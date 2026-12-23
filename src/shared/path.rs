@@ -47,6 +47,8 @@ mod tests {
     #[test]
     fn resolves_standard_system_binary_without_spawning_which() {
         assert!(binary_exists("sh"));
-        assert!(!binary_exists("definitely_nonexistent_novim_binary_xyz987"));
+        assert!(!binary_exists(
+            "definitely_nonexistent_nimodo_binary_xyz987"
+        ));
     }
 }

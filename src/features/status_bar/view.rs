@@ -45,7 +45,7 @@ pub fn render_status_bar(
     let mut left_len = 0usize;
 
     // Accent pill (clickable to toggle Standard <-> Blockchain mode!).
-    let mode_pill = format!(" NOVIM · {} · {focus_label} ", mode.pill());
+    let mode_pill = format!(" NIMODO · {} · {focus_label} ", mode.pill());
     let mode_w = mode_pill.chars().count() as u16;
     geom.mode_rect = Rect::new(area.x, area.y, mode_w, 1);
     left_len += mode_w as usize;

@@ -149,7 +149,7 @@ impl ExtensionsState {
         self.installed_themes.clear();
         self.installed_icon_themes.clear();
 
-        // 1. Scan extensions installed directly inside novim (~/.config/novim/extensions)
+        // 1. Scan extensions installed directly inside nimodo (~/.config/nimodo/extensions)
         //    plus legacy ~/.config/vcode/extensions so existing installs keep working.
         for ext_dir in [
             UserConfig::extensions_dir(),
@@ -657,7 +657,7 @@ fn install_extension_blocking(
     let mut discovered_themes = Vec::new();
     let mut discovered_icon_themes = Vec::new();
     if let Some(url) = download_url {
-        let tmp_vsix = std::env::temp_dir().join(format!("novim-{}.vsix", ext.id));
+        let tmp_vsix = std::env::temp_dir().join(format!("nimodo-{}.vsix", ext.id));
         let dl = Command::new("curl")
             .args(["-sSL", "--max-time", "30", "-o"])
             .arg(&tmp_vsix)
@@ -697,7 +697,7 @@ fn install_extension_blocking(
     }
 
     // Write marker file so even curated linter packs show as installed.
-    let _ = fs::write(ext_root.join(".novim-installed"), &ext.id);
+    let _ = fs::write(ext_root.join(".nimodo-installed"), &ext.id);
 
     if notes.is_empty() {
         notes.push("activated".to_string());
@@ -858,7 +858,7 @@ fn curated_extensions() -> Vec<MarketplaceExtension> {
             namespace: "PKief".to_string(),
             name: "material-icon-theme".to_string(),
             display_name: "Material Icon Theme (VS Code Icons)".to_string(),
-            description: "The iconic Material Design file & folder icons for VS Code. Loads exact file/folder rules and authentic SVG colors live in novim.".to_string(),
+            description: "The iconic Material Design file & folder icons for VS Code. Loads exact file/folder rules and authentic SVG colors live in nimodo.".to_string(),
             version: "latest".to_string(),
             download_url: None,
             bun_package: None,
@@ -882,7 +882,7 @@ fn curated_extensions() -> Vec<MarketplaceExtension> {
             namespace: "miguelsolorio".to_string(),
             name: "symbols".to_string(),
             display_name: "Symbols Icon Theme (Open VSX)".to_string(),
-            description: "Minimalist Symbols file & folder icon theme compatible with VS Code and novim.".to_string(),
+            description: "Minimalist Symbols file & folder icon theme compatible with VS Code and nimodo.".to_string(),
             version: "latest".to_string(),
             download_url: None,
             bun_package: None,
@@ -894,7 +894,7 @@ fn curated_extensions() -> Vec<MarketplaceExtension> {
             namespace: "zhuangtongfa".to_string(),
             name: "material-theme".to_string(),
             display_name: "One Dark Pro (Open VSX Theme)".to_string(),
-            description: "Atom's iconic One Dark theme for VS Code. Downloads `.vsix` from Open VSX and loads its colors live into novim.".to_string(),
+            description: "Atom's iconic One Dark theme for VS Code. Downloads `.vsix` from Open VSX and loads its colors live into nimodo.".to_string(),
             version: "latest".to_string(),
             download_url: None,
             bun_package: None,

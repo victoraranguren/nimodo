@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-/// Domain-level errors for novim subsystems.
+/// Domain-level errors for nimodo subsystems.
 #[derive(Debug, Error)]
-pub enum NovimError {
+pub enum NimodoError {
     #[error("failed to read or write '{path}': {source}")]
     FileIo {
         path: PathBuf,

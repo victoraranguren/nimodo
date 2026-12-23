@@ -80,7 +80,7 @@ impl ThemeId {
                 git_deleted: Color::Rgb(224, 108, 117),
                 match_highlight: Color::Rgb(209, 154, 102),
                 bracket_match_bg: Color::Rgb(72, 79, 96),
-                syntect_theme: "novim-one-dark-pro".to_string(),
+                syntect_theme: "nimodo-one-dark-pro".to_string(),
             },
             Self::TokyoNight => Theme {
                 display_name: self.name().to_string(),
@@ -570,7 +570,7 @@ pub fn builtin_one_dark_pro_syntect_theme() -> SyntectTheme {
 
     SyntectTheme {
         name: Some("One Dark Pro".to_string()),
-        author: Some("novim".to_string()),
+        author: Some("nimodo".to_string()),
         settings: ThemeSettings {
             foreground: Some(SyntectColor {
                 r: 171,

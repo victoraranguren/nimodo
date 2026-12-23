@@ -22,7 +22,7 @@ pub enum IconThemeChoice {
 impl IconThemeChoice {
     pub fn display_name(&self) -> &str {
         match self {
-            Self::Builtin => "Built-in novim Icons",
+            Self::Builtin => "Built-in nimodo Icons",
             Self::VsCode { label, .. } => label.as_str(),
         }
     }
@@ -377,7 +377,7 @@ impl CommandPaletteState {
                 "F2",
                 Action::OpenShortcutsHelp,
             ),
-            cmd("App", "Quit novim", "Ctrl+Q", Action::Quit),
+            cmd("App", "Quit nimodo", "Ctrl+Q", Action::Quit),
             cmd(
                 "App",
                 "Force Quit (Discard Unsaved Changes)",
@@ -413,7 +413,7 @@ impl CommandPaletteState {
             active_theme_name: ThemeId::OneDarkPro.name().to_string(),
             icon_theme_choices: vec![IconThemeChoice::Builtin],
             filtered_icon_themes: Vec::new(),
-            active_icon_theme_name: "Built-in novim Icons".to_string(),
+            active_icon_theme_name: "Built-in nimodo Icons".to_string(),
             modal_area: Rect::default(),
             list_area: Rect::default(),
             unsaved_files: Vec::new(),

@@ -1,16 +1,16 @@
 [package]
-name = "novim"
+name = "nimodo"
 version = "0.6.0"
 edition = "2024"
 authors = ["Victor Aranguren"]
 description = "VS Code inside your terminal in Rust — zero Vim modes, VS Code color & icon themes, Open VSX, GitLens, multi-session terminal, native LSP, and Standard/Blockchain (Solana + EVM) modes."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-keywords = ["editor", "tui", "vscode", "novim", "solana"]
+keywords = ["editor", "tui", "vscode", "nimodo", "solana"]
 categories = ["command-line-utilities", "development-tools", "text-editors"]
 
 [[bin]]
-name = "novim"
+name = "nimodo"
 path = "src/main.rs"
 
 [dependencies]
