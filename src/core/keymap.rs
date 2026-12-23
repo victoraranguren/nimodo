@@ -138,8 +138,23 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         keys: "Ctrl+A / Ctrl+D",
-        label: "Select All / Select Word",
+        label: "Select All / Multi-Cursor Next Match",
         category: "Editing",
+    },
+    ShortcutEntry {
+        keys: "Alt+Click / Esc",
+        label: "Add Extra Cursor / Clear Multi-Cursors",
+        category: "Editing",
+    },
+    ShortcutEntry {
+        keys: "Ctrl+\\ / Alt+\\",
+        label: "Toggle Split Editor / Switch Split Pane",
+        category: "Layout",
+    },
+    ShortcutEntry {
+        keys: "Shift+PgUp / Wheel",
+        label: "Scroll Integrated Terminal History",
+        category: "Layout",
     },
     ShortcutEntry {
         keys: "Shift+Arrows",
@@ -255,6 +270,7 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('g') => return Some(Action::OpenGoToLine),
             KeyCode::Char('b') => return Some(Action::ToggleSidebar),
             KeyCode::Char('`') | KeyCode::Char('j') => return Some(Action::ToggleTerminal),
+            KeyCode::Char('\\') => return Some(Action::ToggleSplitEditor),
             KeyCode::Char(' ') => return Some(Action::TriggerCompletion),
             KeyCode::Char('-') => return Some(Action::JumpBack),
             KeyCode::Char('s') => return Some(Action::Save),
@@ -301,6 +317,7 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Char(']') => return Some(Action::NextGitHunk),
             KeyCode::Char('[') => return Some(Action::PrevGitHunk),
             KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::OpenThemePicker),
+            KeyCode::Char('\\') => return Some(Action::FocusOtherSplit),
             KeyCode::Char('p') | KeyCode::Char('P') => return Some(Action::OpenCommandPalette),
             _ => {}
         }
@@ -320,6 +337,7 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Backspace => return Some(Action::Backspace),
             KeyCode::Delete => return Some(Action::Delete),
             KeyCode::Enter => return Some(Action::InsertNewline),
+            KeyCode::Esc => return Some(Action::ClearExtraCursors),
             KeyCode::Tab => return Some(Action::Indent),
             KeyCode::BackTab => return Some(Action::Outdent),
             KeyCode::Char(c) => return Some(Action::InsertChar(c)),
@@ -331,6 +349,7 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
         match event.code {
             KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::OpenThemePicker),
             KeyCode::Char('d') | KeyCode::Char('D') => return Some(Action::OpenFileGitDiff),
+            KeyCode::Char('\\') => return Some(Action::FocusOtherSplit),
             _ => {}
         }
     }
@@ -373,6 +392,7 @@ pub fn map_global_shortcut(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('B') => return Some(Action::OpenBlockchainPanel),
             KeyCode::Char('b') => return Some(Action::ToggleSidebar),
             KeyCode::Char('`') | KeyCode::Char('j') => return Some(Action::ToggleTerminal),
+            KeyCode::Char('\\') => return Some(Action::ToggleSplitEditor),
             KeyCode::Char('q') => return Some(Action::Quit),
             KeyCode::Char('s') if shift => return Some(Action::SaveAll),
             KeyCode::Char('S') => return Some(Action::SaveAll),
@@ -385,6 +405,7 @@ pub fn map_global_shortcut(event: KeyEvent) -> Option<Action> {
         match event.code {
             KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::OpenThemePicker),
             KeyCode::Char('d') | KeyCode::Char('D') => return Some(Action::OpenFileGitDiff),
+            KeyCode::Char('\\') => return Some(Action::FocusOtherSplit),
             _ => {}
         }
     }

@@ -60,11 +60,33 @@ pub fn render_editor(
     render_breadcrumbs(frame, chunks[1], editor, workspace_root, theme, icon_mode);
 
     let canvas_area = chunks[2];
-    editor.geometry.text_area = canvas_area;
+    editor.geometry.secondary_area = Rect::default();
+
+    let (primary_area, secondary_area) =
+        if editor.split_open && canvas_area.width >= 50 && !editor.docs.is_empty() {
+            let split = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(canvas_area);
+            if editor.active_on_right {
+                (split[1], Some(split[0]))
+            } else {
+                (split[0], Some(split[1]))
+            }
+        } else {
+            (canvas_area, None)
+        };
+
+    editor.geometry.text_area = primary_area;
+
+    if let Some(sec_rect) = secondary_area {
+        editor.geometry.secondary_area = sec_rect;
+        render_secondary_split_pane(frame, sec_rect, editor, theme);
+    }
 
     let cursor_pos = render_code_canvas(
         frame,
-        canvas_area,
+        primary_area,
         editor,
         file_diags,
         web3_lenses,
@@ -76,13 +98,95 @@ pub fn render_editor(
     );
 
     if editor.find.open {
-        let find_cursor = render_find_bar(frame, canvas_area, editor, theme);
+        let find_cursor = render_find_bar(frame, primary_area, editor, theme);
         if find_cursor.is_some() {
             return find_cursor;
         }
     }
 
     cursor_pos
+}
+
+fn render_secondary_split_pane(
+    frame: &mut Frame,
+    area: Rect,
+    editor: &mut EditorState,
+    theme: &Theme,
+) {
+    let sec_idx = editor
+        .secondary_active
+        .min(editor.docs.len().saturating_sub(1));
+    let Some(doc) = editor.docs.get(sec_idx) else {
+        return;
+    };
+    let title = format!(" Split: {} (Click or Ctrl+\\ to switch) ", doc.title);
+    let block = Block::default()
+        .title(Span::styled(title, Style::default().fg(theme.fg_dim)))
+        .borders(if editor.active_on_right {
+            Borders::RIGHT
+        } else {
+            Borders::LEFT
+        })
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let visible_h = inner.height as usize;
+    if visible_h == 0 || inner.width < 6 {
+        return;
+    }
+
+    let line_count = doc.line_count();
+    let scroll_y = doc.scroll_y.min(line_count.saturating_sub(1));
+    let tab_size = doc.tab_size.max(1);
+    let end_line = (scroll_y + visible_h).min(line_count).saturating_sub(1);
+    let highlighted: Vec<Vec<StyledSegment>> = editor
+        .highlighter
+        .highlighted_lines(doc, &theme.syntect_theme, end_line, theme.fg)
+        .to_vec();
+
+    let digits = line_count.to_string().len().max(3);
+    let code_w = inner.width.saturating_sub((digits + 4) as u16) as usize;
+    let mut lines = Vec::with_capacity(visible_h);
+    for row in 0..visible_h {
+        let line_idx = scroll_y + row;
+        if line_idx >= line_count {
+            lines.push(Line::from(Span::styled(
+                format!("{:>width$} ", "~", width = digits + 1),
+                Style::default().fg(theme.border).bg(theme.bg),
+            )));
+            continue;
+        }
+        let mut spans = vec![
+            Span::styled(
+                format!("{:>width$} ", line_idx + 1, width = digits),
+                Style::default().fg(theme.fg_gutter).bg(theme.bg),
+            ),
+            Span::styled("│ ", Style::default().fg(theme.border).bg(theme.bg)),
+        ];
+        let mut col_used = 0usize;
+        if let Some(segs) = highlighted.get(line_idx) {
+            for seg in segs {
+                if col_used >= code_w {
+                    break;
+                }
+                let expanded = seg.text.replace('\t', &" ".repeat(tab_size));
+                let avail = code_w.saturating_sub(col_used);
+                let clipped: String = expanded.chars().take(avail).collect();
+                col_used += clipped.chars().count();
+                spans.push(Span::styled(
+                    clipped,
+                    Style::default().fg(seg.fg).bg(theme.bg),
+                ));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.bg)),
+        inner,
+    );
 }
 
 fn render_tab_bar(
@@ -275,29 +379,34 @@ fn render_code_canvas(
         line_lenses.insert(lens.line, lens);
     }
 
-    let (line_count, gutter_width) = {
+    let word_wrap = editor.word_wrap;
+    let (line_count, gutter_width, tab_size) = {
         let doc = editor.active_doc()?;
         let lc = doc.line_count();
         let digits = lc.to_string().len().max(3);
         // Format: ` ` + git_sign(1) + ` ` + line_num(digits) + ` │ `
-        (lc, (digits + 5) as u16)
+        (lc, (digits + 5) as u16, doc.tab_size.max(1))
     };
     let show_scrollbar = line_count > visible_height && area.width > gutter_width + 4;
     let scrollbar_w: u16 = if show_scrollbar { 1 } else { 0 };
     editor.geometry.gutter_width = gutter_width;
-    let code_width = area.width.saturating_sub(gutter_width + scrollbar_w) as usize;
+    let code_width = (area.width.saturating_sub(gutter_width + scrollbar_w) as usize).max(1);
 
-    let (scroll_y, scroll_x, cursor, selection, bracket_pair, git_diffs, end_line) = {
+    let (scroll_y, scroll_x, cursor, selections, extra_cursors, bracket_pair, git_diffs, end_line) = {
         let doc = editor.active_doc_mut()?;
-        doc.ensure_cursor_visible(visible_height, code_width.max(1));
+        if word_wrap {
+            doc.scroll_x = 0;
+        }
+        doc.ensure_cursor_visible(visible_height, code_width);
         let end = (doc.scroll_y + visible_height)
             .min(line_count)
             .saturating_sub(1);
         (
             doc.scroll_y,
-            doc.scroll_x,
+            if word_wrap { 0 } else { doc.scroll_x },
             doc.cursor,
-            doc.selection_range(),
+            doc.all_selection_ranges(),
+            doc.extra_cursor_positions(),
             doc.matching_bracket(),
             doc.git_diffs.clone(),
             end,
@@ -318,16 +427,20 @@ fn render_code_canvas(
     let find_open = editor.find.open;
 
     let mut rendered_lines: Vec<Line> = Vec::with_capacity(visible_height);
+    let mut row_map: Vec<(usize, usize)> = Vec::with_capacity(visible_height);
     let num_digits = (gutter_width as usize).saturating_sub(5);
+    let mut hardware_cursor: Option<(u16, u16)> = None;
 
-    for screen_row in 0..visible_height {
-        let line_idx = scroll_y + screen_row;
+    let mut line_idx = scroll_y;
+    while rendered_lines.len() < visible_height {
         if line_idx >= line_count {
             let tilde = format!("{:>width$} ", "~", width = num_digits + 2);
             rendered_lines.push(Line::from(Span::styled(
                 tilde,
                 Style::default().fg(theme.border).bg(theme.bg),
             )));
+            row_map.push((line_count.saturating_sub(1), 0));
+            line_idx += 1;
             continue;
         }
 
@@ -338,66 +451,9 @@ fn render_code_canvas(
             theme.bg
         };
 
-        let mut spans: Vec<Span> = Vec::new();
-
-        // Gutter marker: Diagnostic icon takes priority over Git diff sign.
-        let (gutter_sym, gutter_color) = if let Some(diag) = line_diags.get(&line_idx) {
-            match diag.severity {
-                Severity::Error => (
-                    match icon_mode {
-                        IconMode::Nerd => "\u{f057}",
-                        IconMode::Unicode => "✖",
-                        IconMode::Ascii => "E",
-                    },
-                    theme.git_deleted,
-                ),
-                Severity::Warning => (
-                    match icon_mode {
-                        IconMode::Nerd => "\u{f071}",
-                        IconMode::Unicode => "▲",
-                        IconMode::Ascii => "W",
-                    },
-                    theme.git_modified,
-                ),
-                Severity::Info => ("i", theme.accent),
-            }
-        } else {
-            match git_diffs.get(&line_idx) {
-                Some(GitLineDiff::Added) => ("▎", theme.git_added),
-                Some(GitLineDiff::Modified) => ("▎", theme.git_modified),
-                Some(GitLineDiff::Deleted) => ("▁", theme.git_deleted),
-                None => (" ", theme.bg),
-            }
-        };
-        spans.push(Span::styled(
-            gutter_sym,
-            Style::default().fg(gutter_color).bg(theme.bg),
-        ));
-
-        // Line number.
-        let num_str = format!(" {:>width$} ", line_idx + 1, width = num_digits);
-        spans.push(Span::styled(
-            num_str,
-            Style::default()
-                .fg(if is_cursor_line {
-                    theme.fg_gutter_active
-                } else {
-                    theme.fg_gutter
-                })
-                .bg(theme.bg)
-                .add_modifier(if is_cursor_line {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-        ));
-        spans.push(Span::styled(
-            "│ ",
-            Style::default().fg(theme.border).bg(line_bg),
-        ));
-
-        // Flatten highlighted segments into per-character styles so selection, search, and brackets overlay cleanly.
-        let mut char_cells: Vec<(char, Color, Modifier)> = Vec::new();
+        // Flatten highlighted segments into visual cells carrying `(char, doc_char_col, fg, mod)`.
+        let mut char_cells: Vec<(char, usize, Color, Modifier)> = Vec::new();
+        let mut src_col = 0usize;
         if let Some(segs) = highlighted.get(line_idx) {
             for seg in segs {
                 let mut m = Modifier::empty();
@@ -409,158 +465,305 @@ fn render_code_canvas(
                 }
                 for ch in seg.text.chars() {
                     if ch == '\t' {
-                        for _ in 0..4 {
-                            char_cells.push((' ', seg.fg, m));
+                        for _ in 0..tab_size {
+                            char_cells.push((' ', src_col, seg.fg, m));
                         }
                     } else {
-                        char_cells.push((ch, seg.fg, m));
+                        char_cells.push((ch, src_col, seg.fg, m));
                     }
+                    src_col += 1;
                 }
             }
         }
+        let line_char_len = src_col;
 
-        let visible_end = (scroll_x + code_width).min(char_cells.len());
-        let visible_start = scroll_x.min(char_cells.len());
-
-        // Group adjacent cells with identical Style into Spans for high FPS rendering.
-        let mut current_style: Option<Style> = None;
-        let mut run = String::new();
-
-        for (col, &(ch, fg, modifier)) in char_cells
-            .iter()
-            .enumerate()
-            .take(visible_end)
-            .skip(visible_start)
-        {
-            let mut bg = line_bg;
-            let mut cell_fg = fg;
-            let mut cell_mod = modifier;
-
-            // Matching bracket highlight.
-            if let Some((b1, b2)) = bracket_pair
-                && ((b1.line == line_idx && b1.col == col)
-                    || (b2.line == line_idx && b2.col == col))
-            {
-                bg = theme.bracket_match_bg;
-                cell_mod |= Modifier::BOLD;
-            }
-
-            // Search match highlight.
-            if find_open {
-                for (m_idx, m) in find_matches.iter().enumerate() {
-                    if m.line == line_idx && col >= m.start_col && col < m.end_col {
-                        if Some(m_idx) == current_find_idx {
-                            bg = theme.bg_search_current;
-                            cell_fg = Color::Rgb(20, 20, 26);
-                            cell_mod |= Modifier::BOLD;
-                        } else {
-                            bg = theme.bg_search_match;
-                        }
-                        break;
-                    }
-                }
-            }
-
-            // Selection highlight (highest priority).
-            if let Some((sel_start, sel_end)) = selection
-                && is_in_selection(Position::new(line_idx, col), sel_start, sel_end)
-            {
-                bg = theme.bg_selection;
-            }
-
-            let style = Style::default().fg(cell_fg).bg(bg).add_modifier(cell_mod);
-            if current_style == Some(style) {
-                run.push(ch);
+        // Build visual row slices (1 row when unwrapped, 1+ chunks when `word_wrap` is ON).
+        let row_ranges: Vec<(usize, usize)> = if word_wrap {
+            if char_cells.is_empty() {
+                vec![(0, 0)]
             } else {
-                if let Some(prev) = current_style {
-                    spans.push(Span::styled(std::mem::take(&mut run), prev));
+                let mut chunks = Vec::new();
+                let mut start = 0;
+                while start < char_cells.len() {
+                    let end = (start + code_width).min(char_cells.len());
+                    chunks.push((start, end));
+                    start = end;
                 }
-                current_style = Some(style);
-                run.push(ch);
+                chunks
             }
+        } else {
+            let v_start = scroll_x.min(char_cells.len());
+            let v_end = (scroll_x + code_width).min(char_cells.len());
+            vec![(v_start, v_end)]
+        };
+
+        for (wrap_idx, (visible_start, visible_end)) in row_ranges.into_iter().enumerate() {
+            if rendered_lines.len() >= visible_height {
+                break;
+            }
+            let screen_row = rendered_lines.len();
+            let row_start_char_col = char_cells.get(visible_start).map_or(line_char_len, |c| c.1);
+            row_map.push((line_idx, row_start_char_col));
+
+            let mut spans: Vec<Span> = Vec::new();
+            if wrap_idx == 0 {
+                // Gutter marker: Diagnostic icon takes priority over Git diff sign.
+                let (gutter_sym, gutter_color) = if let Some(diag) = line_diags.get(&line_idx) {
+                    match diag.severity {
+                        Severity::Error => (
+                            match icon_mode {
+                                IconMode::Nerd => "\u{f057}",
+                                IconMode::Unicode => "✖",
+                                IconMode::Ascii => "E",
+                            },
+                            theme.git_deleted,
+                        ),
+                        Severity::Warning => (
+                            match icon_mode {
+                                IconMode::Nerd => "\u{f071}",
+                                IconMode::Unicode => "▲",
+                                IconMode::Ascii => "W",
+                            },
+                            theme.git_modified,
+                        ),
+                        Severity::Info => ("i", theme.accent),
+                    }
+                } else {
+                    match git_diffs.get(&line_idx) {
+                        Some(GitLineDiff::Added) => ("▎", theme.git_added),
+                        Some(GitLineDiff::Modified) => ("▎", theme.git_modified),
+                        Some(GitLineDiff::Deleted) => ("▁", theme.git_deleted),
+                        None => (" ", theme.bg),
+                    }
+                };
+                spans.push(Span::styled(
+                    gutter_sym,
+                    Style::default().fg(gutter_color).bg(theme.bg),
+                ));
+
+                let num_str = format!(" {:>width$} ", line_idx + 1, width = num_digits);
+                spans.push(Span::styled(
+                    num_str,
+                    Style::default()
+                        .fg(if is_cursor_line {
+                            theme.fg_gutter_active
+                        } else {
+                            theme.fg_gutter
+                        })
+                        .bg(theme.bg)
+                        .add_modifier(if is_cursor_line {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ));
+                spans.push(Span::styled(
+                    "│ ",
+                    Style::default().fg(theme.border).bg(line_bg),
+                ));
+            } else {
+                // Wrapped continuation row gutter.
+                let cont = format!("  {:>width$} ", "↪", width = num_digits);
+                spans.push(Span::styled(
+                    cont,
+                    Style::default().fg(theme.fg_dim).bg(theme.bg),
+                ));
+                spans.push(Span::styled(
+                    "│ ",
+                    Style::default().fg(theme.border).bg(line_bg),
+                ));
+            }
+
+            // Compute hardware cursor coordinates if primary cursor lands on this visual row.
+            if focused && !editor.find.open && is_cursor_line && hardware_cursor.is_none() {
+                let visual_cur = char_cells
+                    .iter()
+                    .position(|c| c.1 >= cursor.col)
+                    .unwrap_or(char_cells.len());
+                let row_covers_cur = if word_wrap {
+                    (visual_cur >= visible_start && visual_cur < visible_end)
+                        || (visual_cur == visible_end
+                            && (visible_end == char_cells.len()
+                                || (visible_end - visible_start) < code_width))
+                } else {
+                    visual_cur >= scroll_x && visual_cur <= scroll_x + code_width
+                };
+                if row_covers_cur {
+                    let rel_x = visual_cur.saturating_sub(visible_start);
+                    let cx = (area.x + gutter_width + rel_x as u16)
+                        .min(area.x + area.width.saturating_sub(scrollbar_w + 1));
+                    let cy = area.y + screen_row as u16;
+                    hardware_cursor = Some((cx, cy));
+                }
+            }
+
+            // Group adjacent cells with identical Style into Spans for high FPS rendering.
+            let mut current_style: Option<Style> = None;
+            let mut run = String::new();
+
+            for &(ch, col, fg, modifier) in &char_cells[visible_start..visible_end] {
+                let mut bg = line_bg;
+                let mut cell_fg = fg;
+                let mut cell_mod = modifier;
+
+                // Matching bracket highlight.
+                if let Some((b1, b2)) = bracket_pair
+                    && ((b1.line == line_idx && b1.col == col)
+                        || (b2.line == line_idx && b2.col == col))
+                {
+                    bg = theme.bracket_match_bg;
+                    cell_mod |= Modifier::BOLD;
+                }
+
+                // Search match highlight.
+                if find_open {
+                    for (m_idx, m) in find_matches.iter().enumerate() {
+                        if m.line == line_idx && col >= m.start_col && col < m.end_col {
+                            if Some(m_idx) == current_find_idx {
+                                bg = theme.bg_search_current;
+                                cell_fg = Color::Rgb(20, 20, 26);
+                                cell_mod |= Modifier::BOLD;
+                            } else {
+                                bg = theme.bg_search_match;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                // Multi-cursor & primary selection highlight.
+                if selections
+                    .iter()
+                    .any(|&(s, e)| is_in_selection(Position::new(line_idx, col), s, e))
+                {
+                    bg = theme.bg_selection;
+                }
+
+                // Secondary (multi-cursor) visual caret highlight.
+                if extra_cursors
+                    .iter()
+                    .any(|c| c.line == line_idx && c.col == col)
+                {
+                    bg = theme.accent_secondary;
+                    cell_fg = theme.bg;
+                    cell_mod |= Modifier::BOLD;
+                }
+
+                let style = Style::default().fg(cell_fg).bg(bg).add_modifier(cell_mod);
+                if current_style == Some(style) {
+                    run.push(ch);
+                } else {
+                    if let Some(prev) = current_style {
+                        spans.push(Span::styled(std::mem::take(&mut run), prev));
+                    }
+                    current_style = Some(style);
+                    run.push(ch);
+                }
+            }
+
+            if let Some(style) = current_style {
+                spans.push(Span::styled(run, style));
+            }
+
+            let mut drawn_cols = visible_end.saturating_sub(visible_start);
+
+            // Render EOL multi-cursor caret when a secondary cursor sits at the end of this line.
+            let is_last_wrap = visible_end == char_cells.len();
+            if is_last_wrap
+                && extra_cursors
+                    .iter()
+                    .any(|c| c.line == line_idx && c.col >= line_char_len)
+                && drawn_cols < code_width
+            {
+                spans.push(Span::styled(
+                    " ",
+                    Style::default().fg(theme.bg).bg(theme.accent_secondary),
+                ));
+                drawn_cols += 1;
+            }
+
+            // Inline lenses appear only on the final visual segment of the line.
+            if is_last_wrap {
+                if error_lens
+                    && let Some(diag) = line_diags.get(&line_idx)
+                    && drawn_cols + 4 < code_width
+                {
+                    let avail = code_width.saturating_sub(drawn_cols + 3);
+                    let badge = match diag.severity {
+                        Severity::Error => "●",
+                        Severity::Warning => "▲",
+                        Severity::Info => "i",
+                    };
+                    let color = match diag.severity {
+                        Severity::Error => theme.git_deleted,
+                        Severity::Warning => theme.git_modified,
+                        Severity::Info => theme.accent,
+                    };
+                    let code_suffix = diag
+                        .code
+                        .as_deref()
+                        .map(|c| format!(" [{c}]"))
+                        .unwrap_or_default();
+                    let raw_msg = format!("   {badge} {}{code_suffix}", diag.message);
+                    let clipped: String = raw_msg.chars().take(avail).collect();
+                    drawn_cols += clipped.chars().count();
+                    spans.push(Span::styled(
+                        clipped,
+                        Style::default()
+                            .fg(color)
+                            .bg(line_bg)
+                            .add_modifier(Modifier::ITALIC),
+                    ));
+                } else if let Some(lens) = line_lenses.get(&line_idx)
+                    && drawn_cols + 4 < code_width
+                {
+                    let avail = code_width.saturating_sub(drawn_cols + 3);
+                    let raw_msg = format!("   {}", lens.text);
+                    let clipped: String = raw_msg.chars().take(avail).collect();
+                    drawn_cols += clipped.chars().count();
+                    spans.push(Span::styled(
+                        clipped,
+                        Style::default()
+                            .fg(if lens.is_warning {
+                                theme.git_modified
+                            } else {
+                                theme.accent_secondary
+                            })
+                            .bg(line_bg)
+                            .add_modifier(Modifier::ITALIC),
+                    ));
+                } else if is_cursor_line
+                    && let Some(blame) = cursor_blame
+                    && drawn_cols + 5 < code_width
+                {
+                    let avail = code_width.saturating_sub(drawn_cols + 3);
+                    let raw_msg = format!("   {}", blame.inline_lens(icon_mode));
+                    let clipped: String = raw_msg.chars().take(avail).collect();
+                    drawn_cols += clipped.chars().count();
+                    spans.push(Span::styled(
+                        clipped,
+                        Style::default()
+                            .fg(theme.fg_dim)
+                            .bg(line_bg)
+                            .add_modifier(Modifier::ITALIC),
+                    ));
+                }
+            }
+
+            if is_cursor_line && drawn_cols < code_width {
+                spans.push(Span::styled(
+                    " ".repeat(code_width - drawn_cols),
+                    Style::default().bg(line_bg),
+                ));
+            }
+
+            rendered_lines.push(Line::from(spans));
         }
 
-        if let Some(style) = current_style {
-            spans.push(Span::styled(run, style));
-        }
-
-        // Error Lens virtual text inline (or Web3 Rent / Storage Slot Lens when in Blockchain Mode!).
-        let mut drawn_cols = visible_end.saturating_sub(visible_start);
-        if error_lens
-            && let Some(diag) = line_diags.get(&line_idx)
-            && drawn_cols + 4 < code_width
-        {
-            let avail = code_width.saturating_sub(drawn_cols + 3);
-            let badge = match diag.severity {
-                Severity::Error => "●",
-                Severity::Warning => "▲",
-                Severity::Info => "i",
-            };
-            let color = match diag.severity {
-                Severity::Error => theme.git_deleted,
-                Severity::Warning => theme.git_modified,
-                Severity::Info => theme.accent,
-            };
-            let code_suffix = diag
-                .code
-                .as_deref()
-                .map(|c| format!(" [{c}]"))
-                .unwrap_or_default();
-            let raw_msg = format!("   {badge} {}{code_suffix}", diag.message);
-            let clipped: String = raw_msg.chars().take(avail).collect();
-            drawn_cols += clipped.chars().count();
-            spans.push(Span::styled(
-                clipped,
-                Style::default()
-                    .fg(color)
-                    .bg(line_bg)
-                    .add_modifier(Modifier::ITALIC),
-            ));
-        } else if let Some(lens) = line_lenses.get(&line_idx)
-            && drawn_cols + 4 < code_width
-        {
-            let avail = code_width.saturating_sub(drawn_cols + 3);
-            let raw_msg = format!("   {}", lens.text);
-            let clipped: String = raw_msg.chars().take(avail).collect();
-            drawn_cols += clipped.chars().count();
-            spans.push(Span::styled(
-                clipped,
-                Style::default()
-                    .fg(if lens.is_warning {
-                        theme.git_modified
-                    } else {
-                        theme.accent_secondary
-                    })
-                    .bg(line_bg)
-                    .add_modifier(Modifier::ITALIC),
-            ));
-        } else if is_cursor_line
-            && let Some(blame) = cursor_blame
-            && drawn_cols + 5 < code_width
-        {
-            let avail = code_width.saturating_sub(drawn_cols + 3);
-            let raw_msg = format!("   {}", blame.inline_lens(icon_mode));
-            let clipped: String = raw_msg.chars().take(avail).collect();
-            drawn_cols += clipped.chars().count();
-            spans.push(Span::styled(
-                clipped,
-                Style::default()
-                    .fg(theme.fg_dim)
-                    .bg(line_bg)
-                    .add_modifier(Modifier::ITALIC),
-            ));
-        }
-
-        // Fill remaining line width with cursor-line highlight so the whole row lights up like VS Code.
-        if is_cursor_line && drawn_cols < code_width {
-            spans.push(Span::styled(
-                " ".repeat(code_width - drawn_cols),
-                Style::default().bg(line_bg),
-            ));
-        }
-
-        rendered_lines.push(Line::from(spans));
+        line_idx += 1;
     }
+
+    editor.geometry.row_map = row_map;
 
     let canvas_rect = Rect::new(
         area.x,
@@ -597,23 +800,7 @@ fn render_code_canvas(
         frame.render_widget(Paragraph::new(sb_lines), sb_rect);
     }
 
-    if focused
-        && !editor.find.open
-        && cursor.line >= scroll_y
-        && cursor.line < scroll_y + visible_height
-        && cursor.col >= scroll_x
-        && cursor.col <= scroll_x + code_width
-    {
-        let rel_y = cursor.line - scroll_y;
-        let rel_x = cursor.col - scroll_x;
-        let cx = area.x + gutter_width + rel_x as u16;
-        let cy = area.y + rel_y as u16;
-        return Some((
-            cx.min(canvas_rect.x + canvas_rect.width.saturating_sub(1)),
-            cy,
-        ));
-    }
-    None
+    hardware_cursor
 }
 
 fn render_find_bar(

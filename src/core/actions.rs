@@ -35,6 +35,7 @@ pub enum Action {
     // Selection, clipboard & history
     SelectAll,
     SelectWord,
+    ClearExtraCursors,
     Copy,
     Cut,
     Paste,
@@ -48,6 +49,8 @@ pub enum Action {
     CloseTab,
     NextTab,
     PrevTab,
+    ToggleSplitEditor,
+    FocusOtherSplit,
 
     // Workbench views & modals
     ToggleSidebar,

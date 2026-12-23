@@ -6,15 +6,19 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use crate::features::diagnostics::Diagnostic;
 use crate::features::editor::buffer::Document;
 use crate::features::lsp::protocol::{
-    CompletionCandidate, CompletionKind, build_did_change, build_did_open, build_did_save,
-    build_initialize_request, build_initialized_notification, build_position_request,
-    char_col_to_utf16, language_id_for_path, parse_completion_response, parse_definition_response,
-    parse_hover_response, parse_publish_diagnostics, server_group_for_language,
+    CompletionCandidate, CompletionKind, build_did_change, build_did_change_incremental,
+    build_did_open, build_did_save, build_initialize_request, build_initialized_notification,
+    build_position_request, char_col_to_utf16, language_id_for_path, parse_completion_response,
+    parse_definition_response, parse_hover_response, parse_publish_diagnostics,
+    server_group_for_language, server_supports_incremental_sync,
 };
+
+const LSP_CHANGE_DEBOUNCE: Duration = Duration::from_millis(80);
 use crate::features::lsp::server::{
     IncomingServerMessage, LspServerProcess, resolve_server_command,
 };
@@ -125,6 +129,7 @@ pub struct LspManager {
     opened_docs: HashMap<PathBuf, i64>,
     pending_docs: HashMap<String, Vec<(PathBuf, String, i64, String)>>,
     pending_requests: HashMap<u64, PendingKind>,
+    debounced_changes: HashMap<PathBuf, Instant>,
     next_req_id: u64,
     incoming_tx: mpsc::Sender<IncomingServerMessage>,
     incoming_rx: mpsc::Receiver<IncomingServerMessage>,
@@ -149,6 +154,7 @@ impl LspManager {
             opened_docs: HashMap::new(),
             pending_docs: HashMap::new(),
             pending_requests: HashMap::new(),
+            debounced_changes: HashMap::new(),
             next_req_id: 1,
             incoming_tx,
             incoming_rx,
@@ -237,6 +243,7 @@ impl LspManager {
         }
     }
 
+    /// Marks `doc` as having unsent edits; flushed incrementally after 80 ms debounce (or immediately before LSP queries).
     pub fn notify_change(&mut self, doc: &Document) {
         let Some(path) = doc.path.as_deref() else {
             return;
@@ -245,28 +252,74 @@ impl LspManager {
             return;
         };
         let group = server_group_for_language(lang_id);
+        if !self.servers.get(group).is_some_and(|s| s.initialized) {
+            return;
+        }
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.debounced_changes.insert(canonical, Instant::now());
+    }
 
+    /// Flushes debounced `didChange` batches (incremental when supported by server, otherwise full text).
+    pub fn flush_debounced_changes(&mut self, docs: &mut [Document], force: bool) {
+        if self.debounced_changes.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let ready: Vec<PathBuf> = self
+            .debounced_changes
+            .iter()
+            .filter(|(_, ts)| force || now.duration_since(**ts) >= LSP_CHANGE_DEBOUNCE)
+            .map(|(p, _)| p.clone())
+            .collect();
+
+        for canonical in ready {
+            self.debounced_changes.remove(&canonical);
+            let Some(doc) = docs.iter_mut().find(|d| {
+                d.path.as_deref().is_some_and(|p| {
+                    p.canonicalize().unwrap_or_else(|_| p.to_path_buf()) == canonical
+                })
+            }) else {
+                continue;
+            };
+            self.send_doc_changes(&canonical, doc);
+        }
+    }
+
+    fn send_doc_changes(&mut self, canonical: &Path, doc: &mut Document) {
+        let Some(lang_id) = language_id_for_path(canonical) else {
+            return;
+        };
+        let group = server_group_for_language(lang_id);
         let Some(srv) = self.servers.get(group) else {
             return;
         };
         if !srv.initialized {
             return;
         }
-        let ver = self.opened_docs.entry(canonical.clone()).or_insert(1);
+        let changes = doc.take_pending_lsp_changes();
+        let ver = self.opened_docs.entry(canonical.to_path_buf()).or_insert(1);
         *ver += 1;
-        srv.send(build_did_change(&canonical, *ver, &doc.rope.to_string()));
+        let ver_val = *ver;
+
+        if srv.incremental_sync && !changes.is_empty() && changes.len() <= 64 {
+            srv.send(build_did_change_incremental(canonical, ver_val, &changes));
+        } else {
+            srv.send(build_did_change(canonical, ver_val, &doc.rope.to_string()));
+        }
     }
 
-    pub fn notify_save(&mut self, doc: &Document) {
-        let Some(path) = doc.path.as_deref() else {
+    pub fn notify_save(&mut self, doc: &mut Document) {
+        let Some(path) = doc.path.clone() else {
             return;
         };
-        let Some(lang_id) = language_id_for_path(path) else {
+        let Some(lang_id) = language_id_for_path(&path) else {
             return;
         };
         let group = server_group_for_language(lang_id);
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let canonical = path.canonicalize().unwrap_or(path);
+        if self.debounced_changes.remove(&canonical).is_some() {
+            self.send_doc_changes(&canonical, doc);
+        }
         if let Some(srv) = self.servers.get(group)
             && srv.initialized
         {
@@ -274,27 +327,25 @@ impl LspManager {
         }
     }
 
-    pub fn request_completion(&mut self, workspace_root: &Path, doc: &Document) {
+    pub fn request_completion(&mut self, workspace_root: &Path, doc: &mut Document) {
         self.hover = None;
         let (prefix_start, prefix) = extract_identifier_prefix(doc);
 
-        if let Some(path) = doc.path.as_deref()
-            && let Some(lang_id) = language_id_for_path(path)
+        if let Some(path) = doc.path.clone()
+            && let Some(lang_id) = language_id_for_path(&path)
         {
             self.ensure_document_opened(workspace_root, doc);
             let group = server_group_for_language(lang_id);
             let is_ready = self.servers.get(group).is_some_and(|s| s.initialized);
             if is_ready {
-                let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-                let ver = self.opened_docs.entry(canonical.clone()).or_insert(1);
-                *ver += 1;
-                let ver_val = *ver;
+                let canonical = path.canonicalize().unwrap_or(path);
+                self.debounced_changes.remove(&canonical);
+                self.send_doc_changes(&canonical, doc);
                 let id = self.alloc_id();
                 let line_str = doc.line_string(doc.cursor.line);
                 let utf16_col = char_col_to_utf16(&line_str, doc.cursor.col);
                 self.pending_requests.insert(id, PendingKind::Completion);
                 if let Some(srv) = self.servers.get(group) {
-                    srv.send(build_did_change(&canonical, ver_val, &doc.rope.to_string()));
                     srv.send(build_position_request(
                         id,
                         "textDocument/completion",
@@ -326,12 +377,12 @@ impl LspManager {
         }
     }
 
-    pub fn request_hover(&mut self, workspace_root: &Path, doc: &Document) -> bool {
+    pub fn request_hover(&mut self, workspace_root: &Path, doc: &mut Document) -> bool {
         self.completion = None;
-        let Some(path) = doc.path.as_deref() else {
+        let Some(path) = doc.path.clone() else {
             return false;
         };
-        let Some(lang_id) = language_id_for_path(path) else {
+        let Some(lang_id) = language_id_for_path(&path) else {
             return false;
         };
         self.ensure_document_opened(workspace_root, doc);
@@ -339,7 +390,10 @@ impl LspManager {
         if !self.servers.get(group).is_some_and(|s| s.initialized) {
             return false;
         }
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let canonical = path.canonicalize().unwrap_or(path);
+        if self.debounced_changes.remove(&canonical).is_some() {
+            self.send_doc_changes(&canonical, doc);
+        }
         let id = self.alloc_id();
         let line_str = doc.line_string(doc.cursor.line);
         let utf16_col = char_col_to_utf16(&line_str, doc.cursor.col);
@@ -356,12 +410,12 @@ impl LspManager {
         true
     }
 
-    pub fn request_definition(&mut self, workspace_root: &Path, doc: &Document) -> bool {
+    pub fn request_definition(&mut self, workspace_root: &Path, doc: &mut Document) -> bool {
         self.close_popups();
-        let Some(path) = doc.path.as_deref() else {
+        let Some(path) = doc.path.clone() else {
             return false;
         };
-        let Some(lang_id) = language_id_for_path(path) else {
+        let Some(lang_id) = language_id_for_path(&path) else {
             return false;
         };
         self.ensure_document_opened(workspace_root, doc);
@@ -369,7 +423,10 @@ impl LspManager {
         if !self.servers.get(group).is_some_and(|s| s.initialized) {
             return false;
         }
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let canonical = path.canonicalize().unwrap_or(path);
+        if self.debounced_changes.remove(&canonical).is_some() {
+            self.send_doc_changes(&canonical, doc);
+        }
         self.jump_history
             .push((canonical.clone(), doc.cursor.line, doc.cursor.col));
         if self.jump_history.len() > 64 {
@@ -422,6 +479,9 @@ impl LspManager {
                 && srv.init_request_id == id
             {
                 srv.initialized = true;
+                if let Some(res) = msg.payload.get("result") {
+                    srv.incremental_sync = server_supports_incremental_sync(res);
+                }
                 srv.send(build_initialized_notification());
                 if let Some(queued) = self.pending_docs.remove(&msg.group) {
                     for (path, lang_id, ver, text) in queued {

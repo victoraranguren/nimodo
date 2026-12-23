@@ -256,6 +256,18 @@ impl CommandPaletteState {
             cmd("View", "Toggle Word Wrap", "Alt+Z", Action::ToggleWordWrap),
             cmd(
                 "View",
+                "Toggle Split Editor Panes",
+                "Ctrl+\\",
+                Action::ToggleSplitEditor,
+            ),
+            cmd(
+                "View",
+                "Switch Active Split Pane",
+                "Alt+\\",
+                Action::FocusOtherSplit,
+            ),
+            cmd(
+                "View",
                 "Cycle Icon Style (Nerd Fonts / Unicode / ASCII)",
                 "",
                 Action::CycleIconMode,

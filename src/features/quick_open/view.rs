@@ -32,10 +32,22 @@ pub fn render_quick_open(
             " Quick Open ({} files) — Esc to close ",
             state.file_results.len()
         ),
-        SearchModalMode::GlobalSearch => format!(
-            " Search Across Workspace ({} matches) — type 2+ chars ",
-            state.grep_results.len()
-        ),
+        SearchModalMode::GlobalSearch => {
+            let mode_tag = if state.regex_mode {
+                "[.* Regex]"
+            } else {
+                "[aa Text]"
+            };
+            let status = if state.searching {
+                "Searching..."
+            } else {
+                "Alt+R: Regex"
+            };
+            format!(
+                " Search Workspace ({} matches) {mode_tag} · {status} ",
+                state.grep_results.len()
+            )
+        }
     };
 
     let outer = Block::default()
@@ -168,10 +180,20 @@ fn render_results_list(
             }
         }
         SearchModalMode::GlobalSearch => {
-            if state.query.trim().len() < 2 {
+            if let Some(err) = &state.regex_error {
                 lines.push(Line::from(Span::styled(
-                    "  Type at least 2 characters to search across files...",
+                    format!("  {err}"),
+                    Style::default().fg(theme.git_deleted),
+                )));
+            } else if state.query.trim().len() < 2 {
+                lines.push(Line::from(Span::styled(
+                    "  Type at least 2 characters (Alt+R toggles Regex)...",
                     Style::default().fg(theme.fg_dim),
+                )));
+            } else if state.searching && state.grep_results.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  Searching workspace in background...",
+                    Style::default().fg(theme.accent),
                 )));
             } else if state.grep_results.is_empty() {
                 lines.push(Line::from(Span::styled(

@@ -8,6 +8,7 @@ use std::thread;
 use serde_json::{Value, json};
 
 use crate::features::lsp::protocol::{read_lsp_message, write_lsp_message};
+use crate::shared::path::binary_exists;
 
 /// Message pushed from a language server reader thread back to the workbench.
 #[derive(Debug)]
@@ -21,6 +22,7 @@ pub struct IncomingServerMessage {
 pub struct LspServerProcess {
     pub name: String,
     pub initialized: bool,
+    pub incremental_sync: bool,
     pub init_request_id: u64,
     tx_out: mpsc::Sender<Value>,
     child: Child,
@@ -112,6 +114,7 @@ impl LspServerProcess {
         Ok(Self {
             name: bin.to_string(),
             initialized: false,
+            incremental_sync: false,
             init_request_id,
             tx_out,
             child,
@@ -168,11 +171,4 @@ pub fn resolve_server_command(group: &str) -> Option<(&'static str, &'static [&'
         }
     }
     None
-}
-
-fn binary_exists(bin: &str) -> bool {
-    Command::new("which")
-        .arg(bin)
-        .output()
-        .is_ok_and(|o| o.status.success())
 }

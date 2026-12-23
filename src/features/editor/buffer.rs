@@ -20,6 +20,16 @@ impl Position {
     }
 }
 
+/// Incremental UTF-16 LSP text change event recorded automatically on every buffer mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspTextChange {
+    pub start_line: usize,
+    pub start_utf16_col: usize,
+    pub end_line: usize,
+    pub end_utf16_col: usize,
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub id: usize,
@@ -28,6 +38,7 @@ pub struct Document {
     pub rope: Rope,
     pub cursor: Position,
     pub anchor: Option<Position>,
+    pub extra_cursors: Vec<(Position, Option<Position>)>,
     pub preferred_col: Option<usize>,
     pub scroll_y: usize,
     pub scroll_x: usize,
@@ -36,6 +47,7 @@ pub struct Document {
     pub history: EditHistory,
     pub version: u64,
     pub git_diffs: HashMap<usize, GitLineDiff>,
+    pub pending_lsp_changes: Vec<LspTextChange>,
 }
 
 impl Document {
@@ -47,6 +59,7 @@ impl Document {
             rope: Rope::new(),
             cursor: Position::default(),
             anchor: None,
+            extra_cursors: Vec::new(),
             preferred_col: None,
             scroll_y: 0,
             scroll_x: 0,
@@ -55,6 +68,7 @@ impl Document {
             history: EditHistory::new(),
             version: 0,
             git_diffs: HashMap::new(),
+            pending_lsp_changes: Vec::new(),
         }
     }
 
@@ -72,6 +86,7 @@ impl Document {
             rope: Rope::new(),
             cursor: Position::default(),
             anchor: None,
+            extra_cursors: Vec::new(),
             preferred_col: None,
             scroll_y: 0,
             scroll_x: 0,
@@ -80,6 +95,7 @@ impl Document {
             history: EditHistory::new(),
             version: 0,
             git_diffs: HashMap::new(),
+            pending_lsp_changes: Vec::new(),
         }
     }
 
@@ -104,6 +120,7 @@ impl Document {
             rope: Rope::from_str(&normalized),
             cursor: Position::default(),
             anchor: None,
+            extra_cursors: Vec::new(),
             preferred_col: None,
             scroll_y: 0,
             scroll_x: 0,
@@ -112,6 +129,7 @@ impl Document {
             history: EditHistory::new(),
             version: 0,
             git_diffs: HashMap::new(),
+            pending_lsp_changes: Vec::new(),
         })
     }
 
@@ -249,6 +267,86 @@ impl Document {
         line
     }
 
+    pub fn begin_undo_group(&mut self) {
+        self.history
+            .begin_group(self.cursor, self.anchor, self.extra_cursors.clone());
+    }
+
+    pub fn end_undo_group(&mut self) {
+        self.history
+            .end_group(self.cursor, self.anchor, self.extra_cursors.clone());
+    }
+
+    pub fn has_extra_cursors(&self) -> bool {
+        !self.extra_cursors.is_empty()
+    }
+
+    pub fn clear_extra_cursors(&mut self) -> bool {
+        if self.extra_cursors.is_empty() {
+            return false;
+        }
+        self.extra_cursors.clear();
+        true
+    }
+
+    pub fn add_cursor_at(&mut self, line: usize, col: usize) {
+        let pos = self.clamp_pos(Position::new(line, col));
+        if pos == self.cursor || self.extra_cursors.iter().any(|(c, _)| *c == pos) {
+            return;
+        }
+        self.extra_cursors.push((pos, None));
+    }
+
+    pub fn all_selection_ranges(&self) -> Vec<(Position, Position)> {
+        let mut ranges = Vec::with_capacity(1 + self.extra_cursors.len());
+        if let Some(r) = self.selection_range() {
+            ranges.push(r);
+        }
+        for &(cur, anc) in &self.extra_cursors {
+            if let Some(a) = anc
+                && a != cur
+            {
+                if a < cur {
+                    ranges.push((a, cur));
+                } else {
+                    ranges.push((cur, a));
+                }
+            }
+        }
+        ranges
+    }
+
+    pub fn extra_cursor_positions(&self) -> Vec<Position> {
+        self.extra_cursors.iter().map(|(c, _)| *c).collect()
+    }
+
+    pub fn take_pending_lsp_changes(&mut self) -> Vec<LspTextChange> {
+        std::mem::take(&mut self.pending_lsp_changes)
+    }
+
+    fn utf16_col_on_line(&self, pos: Position) -> usize {
+        if pos.line >= self.rope.len_lines() {
+            return 0;
+        }
+        let line_slice = self.rope.line(pos.line);
+        let max_c = pos.col.min(line_slice.len_chars());
+        line_slice.chars().take(max_c).map(char::len_utf16).sum()
+    }
+
+    fn record_lsp_change(&mut self, start_char: usize, end_char: usize, inserted: &str) {
+        let start_pos = self.char_idx_to_pos(start_char);
+        let end_pos = self.char_idx_to_pos(end_char);
+        let start_utf16_col = self.utf16_col_on_line(start_pos);
+        let end_utf16_col = self.utf16_col_on_line(end_pos);
+        self.pending_lsp_changes.push(LspTextChange {
+            start_line: start_pos.line,
+            start_utf16_col,
+            end_line: end_pos.line,
+            end_utf16_col,
+            text: inserted.to_string(),
+        });
+    }
+
     fn apply_edit(
         &mut self,
         start_char: usize,
@@ -260,6 +358,9 @@ impl Document {
         let end = end_char.min(self.rope.len_chars()).max(start);
         let cursor_before = self.cursor;
         let anchor_before = self.anchor;
+        let extra_before = self.extra_cursors.clone();
+
+        self.record_lsp_change(start, end, inserted);
 
         let removed = self.rope.slice(start..end).to_string();
         if start < end {
@@ -282,10 +383,79 @@ impl Document {
             inserted.to_string(),
             cursor_before,
             anchor_before,
+            extra_before,
             self.cursor,
             self.anchor,
+            self.extra_cursors.clone(),
             coalesceable,
         );
+    }
+
+    /// Executes an edit callback across primary + all extra cursors bottom-to-top in one atomic Undo group.
+    fn apply_multi_cursor_edit<F>(&mut self, mut make_edit: F)
+    where
+        F: FnMut(&Self, usize, usize) -> (usize, usize, String),
+    {
+        // Collect (original_idx, cursor_char, anchor_char)
+        let mut all: Vec<(usize, usize, Option<usize>)> =
+            Vec::with_capacity(1 + self.extra_cursors.len());
+        all.push((
+            0,
+            self.pos_to_char_idx(self.cursor),
+            self.anchor.map(|a| self.pos_to_char_idx(a)),
+        ));
+        for (i, &(c, a)) in self.extra_cursors.iter().enumerate() {
+            all.push((
+                i + 1,
+                self.pos_to_char_idx(c),
+                a.map(|p| self.pos_to_char_idx(p)),
+            ));
+        }
+
+        // Sort descending by start position so edits at bottom never invalidate offsets above.
+        all.sort_by(|a, b| {
+            let a_start = a.2.map_or(a.1, |anc| anc.min(a.1));
+            let b_start = b.2.map_or(b.1, |anc| anc.min(b.1));
+            b_start.cmp(&a_start).then_with(|| b.1.cmp(&a.1))
+        });
+
+        self.begin_undo_group();
+        // Store (original_idx, final_char_idx) for already-processed cursors (below current).
+        let mut processed: Vec<(usize, usize)> = Vec::with_capacity(all.len());
+
+        for (orig_idx, cur_idx, anc_idx) in all {
+            let (sel_start, sel_end) = match anc_idx {
+                Some(a) if a != cur_idx => (a.min(cur_idx), a.max(cur_idx)),
+                _ => (cur_idx, cur_idx),
+            };
+            let (edit_start, edit_end, inserted) = make_edit(self, sel_start, sel_end);
+            let removed_len = edit_end.saturating_sub(edit_start);
+            let inserted_len = inserted.chars().count();
+            if edit_start != edit_end || !inserted.is_empty() {
+                self.apply_edit(edit_start, edit_end, &inserted, false);
+            }
+            let delta = inserted_len as isize - removed_len as isize;
+            for (_, p_idx) in &mut processed {
+                *p_idx = (*p_idx as isize + delta).max(0) as usize;
+            }
+            processed.push((orig_idx, edit_start + inserted_len));
+        }
+
+        processed.sort_by_key(|(orig, _)| *orig);
+        let mut primary_pos = self.cursor;
+        let mut new_extras = Vec::new();
+        for (orig, idx) in processed {
+            let pos = self.char_idx_to_pos(idx);
+            if orig == 0 {
+                primary_pos = pos;
+            } else if pos != primary_pos && !new_extras.iter().any(|(p, _)| *p == pos) {
+                new_extras.push((pos, None));
+            }
+        }
+        self.cursor = primary_pos;
+        self.anchor = None;
+        self.extra_cursors = new_extras;
+        self.end_undo_group();
     }
 
     pub fn delete_selection(&mut self) -> bool {
@@ -299,6 +469,11 @@ impl Document {
     }
 
     pub fn insert_char(&mut self, ch: char) {
+        if self.has_extra_cursors() {
+            let s = ch.to_string();
+            self.apply_multi_cursor_edit(|_, start, end| (start, end, s.clone()));
+            return;
+        }
         // VS Code surround-selection: typing `(`, `[`, `{`, `"`, `'` wraps selected text!
         if let Some((start, end)) = self.selection_range()
             && let Some(close) = closing_pair(ch)
@@ -359,6 +534,10 @@ impl Document {
 
     pub fn insert_str(&mut self, raw: &str) {
         let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        if self.has_extra_cursors() {
+            self.apply_multi_cursor_edit(|_, start, end| (start, end, normalized.clone()));
+            return;
+        }
         let (s, e) = if let Some((start, end)) = self.selection_range() {
             (self.pos_to_char_idx(start), self.pos_to_char_idx(end))
         } else {
@@ -369,6 +548,10 @@ impl Document {
     }
 
     pub fn insert_newline(&mut self) {
+        if self.has_extra_cursors() {
+            self.apply_multi_cursor_edit(|_, start, end| (start, end, "\n".to_string()));
+            return;
+        }
         if self.has_selection() {
             self.delete_selection();
         }
@@ -406,6 +589,18 @@ impl Document {
     }
 
     pub fn backspace(&mut self) {
+        if self.has_extra_cursors() {
+            self.apply_multi_cursor_edit(|_, start, end| {
+                if start < end {
+                    (start, end, String::new())
+                } else if start > 0 {
+                    (start - 1, start, String::new())
+                } else {
+                    (start, start, String::new())
+                }
+            });
+            return;
+        }
         if self.delete_selection() {
             return;
         }
@@ -426,6 +621,18 @@ impl Document {
     }
 
     pub fn delete(&mut self) {
+        if self.has_extra_cursors() {
+            self.apply_multi_cursor_edit(|doc, start, end| {
+                if start < end {
+                    (start, end, String::new())
+                } else if start < doc.rope.len_chars() {
+                    (start, start + 1, String::new())
+                } else {
+                    (start, start, String::new())
+                }
+            });
+            return;
+        }
         if self.delete_selection() {
             return;
         }
@@ -704,18 +911,27 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(delta) = self.history.pop_undo() else {
+        let Some(tx) = self.history.pop_undo() else {
             return false;
         };
-        let end = (delta.start_char + delta.inserted.chars().count()).min(self.rope.len_chars());
-        if delta.start_char < end {
-            self.rope.remove(delta.start_char..end);
+        for delta in tx.deltas.iter().rev() {
+            let end =
+                (delta.start_char + delta.inserted.chars().count()).min(self.rope.len_chars());
+            self.record_lsp_change(delta.start_char, end, &delta.removed);
+            if delta.start_char < end {
+                self.rope.remove(delta.start_char..end);
+            }
+            if !delta.removed.is_empty() {
+                self.rope.insert(delta.start_char, &delta.removed);
+            }
         }
-        if !delta.removed.is_empty() {
-            self.rope.insert(delta.start_char, &delta.removed);
-        }
-        self.cursor = self.clamp_pos(delta.cursor_before);
-        self.anchor = delta.anchor_before.map(|p| self.clamp_pos(p));
+        self.cursor = self.clamp_pos(tx.cursor_before);
+        self.anchor = tx.anchor_before.map(|p| self.clamp_pos(p));
+        self.extra_cursors = tx
+            .extra_cursors_before
+            .into_iter()
+            .map(|(c, a)| (self.clamp_pos(c), a.map(|p| self.clamp_pos(p))))
+            .collect();
         self.preferred_col = None;
         self.follow_cursor = true;
         self.version = self.version.wrapping_add(1);
@@ -723,22 +939,82 @@ impl Document {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(delta) = self.history.pop_redo() else {
+        let Some(tx) = self.history.pop_redo() else {
             return false;
         };
-        let end = (delta.start_char + delta.removed.chars().count()).min(self.rope.len_chars());
-        if delta.start_char < end {
-            self.rope.remove(delta.start_char..end);
+        for delta in &tx.deltas {
+            let end = (delta.start_char + delta.removed.chars().count()).min(self.rope.len_chars());
+            self.record_lsp_change(delta.start_char, end, &delta.inserted);
+            if delta.start_char < end {
+                self.rope.remove(delta.start_char..end);
+            }
+            if !delta.inserted.is_empty() {
+                self.rope.insert(delta.start_char, &delta.inserted);
+            }
         }
-        if !delta.inserted.is_empty() {
-            self.rope.insert(delta.start_char, &delta.inserted);
-        }
-        self.cursor = self.clamp_pos(delta.cursor_after);
-        self.anchor = delta.anchor_after.map(|p| self.clamp_pos(p));
+        self.cursor = self.clamp_pos(tx.cursor_after);
+        self.anchor = tx.anchor_after.map(|p| self.clamp_pos(p));
+        self.extra_cursors = tx
+            .extra_cursors_after
+            .into_iter()
+            .map(|(c, a)| (self.clamp_pos(c), a.map(|p| self.clamp_pos(p))))
+            .collect();
         self.preferred_col = None;
         self.follow_cursor = true;
         self.version = self.version.wrapping_add(1);
         true
+    }
+
+    /// VS Code `Ctrl+D`: selects the word under cursor on first press, then adds a multi-cursor
+    /// on the next occurrence of the selected text on each subsequent press (wrapping around).
+    pub fn select_next_occurrence(&mut self) -> bool {
+        let Some(needle) = self.selected_text() else {
+            self.select_word_at_cursor();
+            return self.has_selection();
+        };
+        if needle.is_empty() || needle.contains('\n') {
+            return false;
+        }
+
+        let needle_chars = needle.chars().count();
+        let existing = self.all_selection_ranges();
+        let search_after = existing
+            .iter()
+            .map(|(_, e)| *e)
+            .max()
+            .unwrap_or(self.cursor);
+
+        let full_text = self.rope.to_string();
+        let mut all_matches: Vec<(Position, Position)> = Vec::new();
+        let mut byte_off = 0usize;
+        while byte_off <= full_text.len() {
+            let Some(rel) = full_text[byte_off..].find(&needle) else {
+                break;
+            };
+            let abs_byte = byte_off + rel;
+            let start_char = full_text[..abs_byte].chars().count();
+            let start_pos = self.char_idx_to_pos(start_char);
+            let end_pos = self.char_idx_to_pos(start_char + needle_chars);
+            all_matches.push((start_pos, end_pos));
+            byte_off = abs_byte + needle.len().max(1);
+        }
+
+        let next_match = all_matches
+            .iter()
+            .find(|&&(s, e)| s >= search_after && !existing.contains(&(s, e)))
+            .or_else(|| {
+                all_matches
+                    .iter()
+                    .find(|&&(s, e)| !existing.contains(&(s, e)))
+            })
+            .copied();
+
+        if let Some((start_pos, end_pos)) = next_match {
+            self.extra_cursors.push((end_pos, Some(start_pos)));
+            true
+        } else {
+            false
+        }
     }
 
     pub fn select_all(&mut self) {
@@ -947,6 +1223,7 @@ impl Document {
     }
 
     pub fn set_cursor_from_click(&mut self, line: usize, col: usize, extend_selection: bool) {
+        self.extra_cursors.clear();
         if extend_selection {
             if self.anchor.is_none() {
                 self.anchor = Some(self.cursor);

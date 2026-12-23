@@ -23,10 +23,17 @@ pub fn render_terminal(
         theme.border
     };
 
-    let title = format!(
-        " TERMINAL ({})  •  Ctrl+` / Ctrl+J to toggle  •  Esc to focus editor ",
-        term.shell_label
-    );
+    let title = if term.scrollback_offset > 0 {
+        format!(
+            " TERMINAL ({})  [SCROLLBACK: -{} lines · Shift+End: live] ",
+            term.shell_label, term.scrollback_offset
+        )
+    } else {
+        format!(
+            " TERMINAL ({})  •  Shift+PgUp/Wheel: scrollback  •  Ctrl+` toggle  •  Esc: editor ",
+            term.shell_label
+        )
+    };
 
     let block = Block::default()
         .title(Span::styled(
@@ -116,7 +123,7 @@ pub fn render_terminal(
         inner,
     );
 
-    if focused && !screen.hide_cursor() {
+    if focused && term.scrollback_offset == 0 && !screen.hide_cursor() {
         let (crow, ccol) = screen.cursor_position();
         let cx = inner.x + ccol.min(inner.width.saturating_sub(1));
         let cy = inner.y + crow.min(inner.height.saturating_sub(1));

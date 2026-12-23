@@ -20,7 +20,10 @@ pub struct EditorGeometry {
     pub tab_hits: Vec<TabHit>,
     pub quit_button_rect: Rect,
     pub text_area: Rect,
+    pub secondary_area: Rect,
     pub gutter_width: u16,
+    /// Maps visible screen row -> `(doc_line, start_char_col)` for wrapped/unwrapped click accuracy.
+    pub row_map: Vec<(usize, usize)>,
     pub welcome_actions: Vec<(Rect, WelcomeAction)>,
 }
 
@@ -40,10 +43,13 @@ pub enum WelcomeAction {
     ToggleTerminal,
 }
 
-/// Manages open document tabs, active editor state, syntax highlighter, and in-file search.
+/// Manages open document tabs, active editor state, split panes, syntax highlighter, and in-file search.
 pub struct EditorState {
     pub docs: Vec<Document>,
     pub active: usize,
+    pub split_open: bool,
+    pub secondary_active: usize,
+    pub active_on_right: bool,
     pub word_wrap: bool,
     pub find: FindReplaceState,
     pub highlighter: SyntaxHighlighter,
@@ -63,6 +69,9 @@ impl EditorState {
         Self {
             docs: Vec::new(),
             active: 0,
+            split_open: false,
+            secondary_active: 0,
+            active_on_right: false,
             word_wrap: false,
             find: FindReplaceState::default(),
             highlighter: SyntaxHighlighter::new(),
@@ -70,6 +79,35 @@ impl EditorState {
             next_id: 1,
             untitled_counter: 1,
         }
+    }
+
+    pub fn toggle_split(&mut self) -> bool {
+        if self.split_open {
+            self.split_open = false;
+            self.active_on_right = false;
+            return false;
+        }
+        if self.docs.is_empty() {
+            return false;
+        }
+        self.split_open = true;
+        self.secondary_active = if self.docs.len() > 1 {
+            (self.active + 1) % self.docs.len()
+        } else {
+            self.active
+        };
+        true
+    }
+
+    pub fn focus_other_split(&mut self) -> bool {
+        if !self.split_open || self.docs.is_empty() {
+            return false;
+        }
+        let sec = self.secondary_active.min(self.docs.len().saturating_sub(1));
+        self.secondary_active = self.active;
+        self.active = sec;
+        self.active_on_right = !self.active_on_right;
+        true
     }
 
     pub fn active_doc(&self) -> Option<&Document> {
@@ -123,9 +161,17 @@ impl EditorState {
         let removed = self.docs.remove(index);
         if self.docs.is_empty() {
             self.active = 0;
+            self.secondary_active = 0;
+            self.split_open = false;
+            self.active_on_right = false;
             self.find.close();
-        } else if self.active >= self.docs.len() {
-            self.active = self.docs.len() - 1;
+        } else {
+            if self.active >= self.docs.len() {
+                self.active = self.docs.len() - 1;
+            }
+            if self.secondary_active >= self.docs.len() {
+                self.secondary_active = self.docs.len() - 1;
+            }
         }
         Some(removed.title)
     }

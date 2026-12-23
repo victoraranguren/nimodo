@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::features::diagnostics::{Diagnostic, Severity};
+use crate::features::editor::buffer::LspTextChange;
 
 /// Writes a single JSON-RPC 2.0 message framed with `Content-Length` headers.
 pub fn write_lsp_message(writer: &mut impl Write, payload: &Value) -> std::io::Result<()> {
@@ -200,6 +201,47 @@ pub fn build_did_change(path: &Path, version: i64, text: &str) -> Value {
     })
 }
 
+/// Builds an incremental LSP `textDocument/didChange` message using exact UTF-16 edit ranges.
+pub fn build_did_change_incremental(path: &Path, version: i64, changes: &[LspTextChange]) -> Value {
+    let arr: Vec<Value> = changes
+        .iter()
+        .map(|c| {
+            json!({
+                "range": {
+                    "start": { "line": c.start_line, "character": c.start_utf16_col },
+                    "end": { "line": c.end_line, "character": c.end_utf16_col }
+                },
+                "text": c.text
+            })
+        })
+        .collect();
+    json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": {
+                "uri": path_to_uri(path),
+                "version": version
+            },
+            "contentChanges": arr
+        }
+    })
+}
+
+/// Inspects an LSP `initialize` response to determine if the server supports incremental sync (`2`).
+pub fn server_supports_incremental_sync(result: &Value) -> bool {
+    let Some(sync) = result
+        .get("capabilities")
+        .and_then(|c| c.get("textDocumentSync"))
+    else {
+        return false;
+    };
+    if let Some(kind) = sync.as_u64() {
+        return kind == 2;
+    }
+    sync.get("change").and_then(Value::as_u64) == Some(2)
+}
+
 pub fn build_did_save(path: &Path, text: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -234,6 +276,21 @@ pub fn char_col_to_utf16(line_text: &str, char_col: usize) -> usize {
     line_text.chars().take(char_col).map(char::len_utf16).sum()
 }
 
+/// Converts a UTF-16 code unit offset returned by an LSP server back into a Rust character column.
+pub fn utf16_col_to_char(line_text: &str, utf16_col: usize) -> usize {
+    let mut utf16_acc = 0usize;
+    let mut char_idx = 0usize;
+    for ch in line_text.chars() {
+        let len16 = ch.len_utf16();
+        if utf16_acc + len16 > utf16_col {
+            break;
+        }
+        utf16_acc += len16;
+        char_idx += 1;
+    }
+    char_idx
+}
+
 /// Parses an LSP `textDocument/publishDiagnostics` notification into `(PathBuf, Vec<Diagnostic>)`.
 pub fn parse_publish_diagnostics(
     params: &Value,
@@ -242,6 +299,9 @@ pub fn parse_publish_diagnostics(
     let uri = params.get("uri")?.as_str()?;
     let path = uri_to_path(uri)?;
     let arr = params.get("diagnostics")?.as_array()?;
+    let file_lines: Vec<String> = std::fs::read_to_string(&path)
+        .map(|s| s.lines().map(ToString::to_string).collect())
+        .unwrap_or_default();
     let mut out = Vec::with_capacity(arr.len());
 
     for item in arr {
@@ -255,10 +315,13 @@ pub fn parse_publish_diagnostics(
             .and_then(|s| s.get("line"))
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
-        let col = start
+        let raw_utf16_col = start
             .and_then(|s| s.get("character"))
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
+        let col = file_lines
+            .get(line)
+            .map_or(raw_utf16_col, |ln| utf16_col_to_char(ln, raw_utf16_col));
         let source = item
             .get("source")
             .and_then(Value::as_str)
@@ -530,5 +593,25 @@ mod tests {
             strip_snippet_placeholders("checked_add(${1:rhs})$0"),
             "checked_add(rhs)"
         );
+    }
+
+    #[test]
+    fn roundtrips_utf16_and_char_columns_with_emojis() {
+        let line = "let rocket = \"🚀\"; // ok";
+        // "🚀" is 1 Rust char but 2 UTF-16 code units!
+        let char_col_after_rocket = 15; // index of closing `"`
+        let utf16 = char_col_to_utf16(line, char_col_after_rocket);
+        assert_eq!(utf16, 16);
+        assert_eq!(utf16_col_to_char(line, utf16), char_col_after_rocket);
+    }
+
+    #[test]
+    fn detects_incremental_sync_capability() {
+        let cap_num = json!({ "capabilities": { "textDocumentSync": 2 } });
+        let cap_obj = json!({ "capabilities": { "textDocumentSync": { "change": 2 } } });
+        let cap_full = json!({ "capabilities": { "textDocumentSync": 1 } });
+        assert!(server_supports_incremental_sync(&cap_num));
+        assert!(server_supports_incremental_sync(&cap_obj));
+        assert!(!server_supports_incremental_sync(&cap_full));
     }
 }

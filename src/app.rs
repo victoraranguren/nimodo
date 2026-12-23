@@ -28,6 +28,7 @@ use crate::features::git::view::render_git_diff_modal;
 use crate::features::git::{GitDiffTab, GitState, compute_hunks, compute_line_diffs};
 use crate::features::integrated_terminal::IntegratedTerminal;
 use crate::features::integrated_terminal::view::render_terminal;
+use crate::features::lsp::protocol::utf16_col_to_char;
 use crate::features::lsp::view::{render_completion_popup, render_hover_popup};
 use crate::features::lsp::{LspManager, LspUiEvent, extract_identifier_prefix};
 use crate::features::quick_open::QuickOpenState;
@@ -177,6 +178,13 @@ impl App {
     pub fn poll_background_dirty(&mut self) -> bool {
         let mut dirty = self.terminal.take_dirty();
 
+        self.lsp
+            .flush_debounced_changes(&mut self.editor.docs, false);
+
+        if self.quick_open.take_dirty() && self.quick_open.poll_grep() {
+            dirty = true;
+        }
+
         if self.git.take_blame_dirty() {
             dirty = true;
         }
@@ -193,10 +201,12 @@ impl App {
                     LspUiEvent::DiagnosticsUpdated(path, diags) => {
                         self.diagnostics.merge_lsp_diagnostics(path, diags);
                     }
-                    LspUiEvent::GoToLocation(path, line, col) => {
+                    LspUiEvent::GoToLocation(path, line, utf16_col) => {
                         self.open_file(&path, Some(line + 1));
                         if let Some(doc) = self.editor.active_doc_mut() {
-                            doc.cursor.col = col.min(doc.line_len(doc.cursor.line));
+                            let line_str = doc.line_string(doc.cursor.line);
+                            let char_col = utf16_col_to_char(&line_str, utf16_col);
+                            doc.cursor.col = char_col.min(doc.line_len(doc.cursor.line));
                         }
                     }
                     LspUiEvent::Notice(msg) => {
@@ -625,6 +635,7 @@ impl App {
 
         // 4. Integrated Terminal focus.
         if self.focus == Focus::Terminal {
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             if key.code == KeyCode::Esc {
                 self.focus = Focus::Editor;
                 return;
@@ -635,6 +646,18 @@ impl App {
             }
             if ctrl && matches!(key.code, KeyCode::Char('`') | KeyCode::Char('j')) {
                 self.dispatch(Action::ToggleTerminal);
+                return;
+            }
+            if shift && key.code == KeyCode::PageUp {
+                self.terminal.scroll_up(8);
+                return;
+            }
+            if shift && key.code == KeyCode::PageDown {
+                self.terminal.scroll_down(8);
+                return;
+            }
+            if shift && key.code == KeyCode::End {
+                self.terminal.scroll_to_bottom();
                 return;
             }
             self.terminal.send_key(key);
@@ -793,12 +816,14 @@ impl App {
 
     fn handle_quick_open_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => self.quick_open.close(),
             KeyCode::Up => self.quick_open.move_up(),
             KeyCode::Down => self.quick_open.move_down(),
             KeyCode::Char('p') if ctrl => self.quick_open.move_up(),
             KeyCode::Char('n') if ctrl => self.quick_open.move_down(),
+            KeyCode::Char('r' | 'R') if alt => self.quick_open.toggle_regex_mode(),
             KeyCode::Enter => {
                 if let Some((path, line)) = self.quick_open.selected_target() {
                     self.quick_open.close();
@@ -809,7 +834,7 @@ impl App {
                 self.quick_open.query.pop();
                 self.quick_open.refresh_results();
             }
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+            KeyCode::Char(c) if !ctrl && !alt => {
                 self.quick_open.query.push(c);
                 self.quick_open.refresh_results();
             }
@@ -1268,13 +1293,23 @@ impl App {
                     }
                 }
 
-                // 6. Editor code canvas click (Ctrl+Click = LSP Go to Definition, Gutter click = Git Diff).
+                // 5b. Clicking secondary split pane focuses it immediately.
+                if self.editor.split_open
+                    && contains_point(self.editor.geometry.secondary_area, col, row)
+                {
+                    self.focus = Focus::Editor;
+                    self.editor.focus_other_split();
+                    return;
+                }
+
+                // 6. Editor code canvas click (Ctrl+Click = LSP Go to Definition, Alt+Click = Multi-Cursor, Gutter = Git Diff).
                 if contains_point(self.editor.geometry.text_area, col, row) {
                     self.focus = Focus::Editor;
                     self.lsp.close_popups();
                     let click_count = self.record_click(col, row);
                     let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
                     let ctrl = mouse.modifiers.contains(KeyModifiers::CONTROL);
+                    let alt = mouse.modifiers.contains(KeyModifiers::ALT);
                     let (target_line, target_col) = self.screen_to_doc_pos(col, row);
 
                     if col < self.editor.geometry.text_area.x + 2
@@ -1288,6 +1323,10 @@ impl App {
                     }
 
                     if let Some(doc) = self.editor.active_doc_mut() {
+                        if alt {
+                            doc.add_cursor_at(target_line, target_col);
+                            return;
+                        }
                         if ctrl {
                             doc.set_cursor_from_click(target_line, target_col, false);
                             self.dispatch(Action::GoToDefinition);
@@ -1338,6 +1377,10 @@ impl App {
                     for _ in 0..3 {
                         self.explorer.move_up();
                     }
+                } else if self.bottom_panel == BottomPanelMode::Terminal
+                    && contains_point(self.bottom_area, col, row)
+                {
+                    self.terminal.scroll_up(3);
                 } else if self.bottom_panel == BottomPanelMode::Problems
                     && contains_point(self.bottom_area, col, row)
                 {
@@ -1353,6 +1396,10 @@ impl App {
                     for _ in 0..3 {
                         self.explorer.move_down();
                     }
+                } else if self.bottom_panel == BottomPanelMode::Terminal
+                    && contains_point(self.bottom_area, col, row)
+                {
+                    self.terminal.scroll_down(3);
                 } else if self.bottom_panel == BottomPanelMode::Problems
                     && contains_point(self.bottom_area, col, row)
                 {
@@ -1388,6 +1435,9 @@ impl App {
         };
         let rel_row = row.saturating_sub(area.y) as usize;
         let rel_col = col.saturating_sub(area.x + gutter) as usize;
+        if let Some(&(doc_line, start_col)) = self.editor.geometry.row_map.get(rel_row) {
+            return (doc_line, start_col + rel_col);
+        }
         (doc.scroll_y + rel_row, doc.scroll_x + rel_col)
     }
 
@@ -1583,12 +1633,12 @@ impl App {
                     .notify("Running linters in background...", ToastKind::Info);
             }
             Action::TriggerCompletion => {
-                if let Some(doc) = self.editor.active_doc() {
+                if let Some(doc) = self.editor.active_doc_mut() {
                     self.lsp.request_completion(&self.workspace_root, doc);
                 }
             }
             Action::ShowHover => {
-                if let Some(doc) = self.editor.active_doc()
+                if let Some(doc) = self.editor.active_doc_mut()
                     && !self.lsp.request_hover(&self.workspace_root, doc)
                 {
                     self.status.notify(
@@ -1598,7 +1648,7 @@ impl App {
                 }
             }
             Action::GoToDefinition => {
-                if let Some(doc) = self.editor.active_doc()
+                if let Some(doc) = self.editor.active_doc_mut()
                     && !self.lsp.request_definition(&self.workspace_root, doc)
                 {
                     self.status.notify(
@@ -1703,7 +1753,7 @@ impl App {
                         self.git.request_blame(&saved_path, true);
                     }
                     self.explorer.refresh();
-                    if let Some(doc) = self.editor.active_doc() {
+                    if let Some(doc) = self.editor.active_doc_mut() {
                         self.lsp.notify_save(doc);
                     }
                     if self.config.lint_on_save {
@@ -1744,6 +1794,32 @@ impl App {
             }
             Action::NextTab => self.editor.next_tab(),
             Action::PrevTab => self.editor.prev_tab(),
+            Action::ToggleSplitEditor => {
+                let opened = self.editor.toggle_split();
+                let msg = if opened {
+                    "Split Editor ON (Alt+\\ or Click to switch pane)"
+                } else {
+                    "Split Editor OFF"
+                };
+                self.status.notify(msg, ToastKind::Info);
+            }
+            Action::FocusOtherSplit => {
+                if self.editor.focus_other_split() {
+                    let title = self
+                        .editor
+                        .active_doc()
+                        .map_or("pane", |d| d.title.as_str());
+                    self.status
+                        .notify(format!("Focused split pane: {title}"), ToastKind::Info);
+                }
+            }
+            Action::ClearExtraCursors => {
+                if let Some(doc) = self.editor.active_doc_mut()
+                    && doc.clear_extra_cursors()
+                {
+                    self.status.notify("Cleared extra cursors", ToastKind::Info);
+                }
+            }
 
             // App lifecycle
             Action::Quit => {
@@ -2073,7 +2149,9 @@ impl App {
             Action::PageUp { select } => doc.page_up(page_lines, select),
             Action::PageDown { select } => doc.page_down(page_lines, select),
             Action::SelectAll => doc.select_all(),
-            Action::SelectWord => doc.select_word_at_cursor(),
+            Action::SelectWord => {
+                doc.select_next_occurrence();
+            }
             Action::Undo => {
                 if !doc.undo() {
                     self.status.notify("Nothing to undo", ToastKind::Info);
@@ -2087,20 +2165,20 @@ impl App {
             _ => {}
         }
 
-        if is_edit && let Some(doc_ref) = self.editor.active_doc() {
-            self.lsp.notify_change(doc_ref);
+        if is_edit && let Some(doc_mut) = self.editor.active_doc_mut() {
+            self.lsp.notify_change(doc_mut);
 
             // Auto-trigger LSP completions on member/path operators (`.` or `::`) when LSP is active.
             if self
                 .lsp
-                .active_server_label(doc_ref.path.as_deref())
+                .active_server_label(doc_mut.path.as_deref())
                 .is_some()
                 && let Some(ch) = typed_char
             {
-                let line = doc_ref.line_string(doc_ref.cursor.line);
-                let before: String = line.chars().take(doc_ref.cursor.col).collect();
+                let line = doc_mut.line_string(doc_mut.cursor.line);
+                let before: String = line.chars().take(doc_mut.cursor.col).collect();
                 if ch == '.' || (ch == ':' && before.ends_with("::")) {
-                    self.lsp.request_completion(&self.workspace_root, doc_ref);
+                    self.lsp.request_completion(&self.workspace_root, doc_mut);
                 }
             }
         }
@@ -2430,6 +2508,204 @@ mod tests {
         // Esc closes cleanly
         app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(!app.git.modal.open);
+    }
+
+    #[test]
+    fn replace_all_undoes_and_redoes_atomically_in_one_step() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.dispatch(Action::NewFile);
+        let original: String = (0..25).map(|i| format!("let foo_{i} = foo;\n")).collect();
+        app.handle_event(Event::Paste(original.clone()));
+
+        app.editor.open_replace();
+        app.editor.find.query = "foo".to_string();
+        app.editor.find.replacement = "bar".to_string();
+        app.editor.refresh_find();
+        let replaced = app.editor.find_replace_all();
+        assert_eq!(replaced, 50);
+
+        let after_replace = app
+            .editor
+            .active_doc()
+            .map(|d| d.rope.to_string())
+            .unwrap_or_default();
+        assert!(!after_replace.contains("foo"));
+        assert!(after_replace.contains("let bar_24 = bar;"));
+
+        // ONE single Undo must revert ALL 50 replacements atomically!
+        app.dispatch(Action::Undo);
+        let after_undo = app
+            .editor
+            .active_doc()
+            .map(|d| d.rope.to_string())
+            .unwrap_or_default();
+        assert_eq!(after_undo, original);
+
+        // ONE single Redo must re-apply ALL 50 replacements atomically!
+        app.dispatch(Action::Redo);
+        let after_redo = app
+            .editor
+            .active_doc()
+            .map(|d| d.rope.to_string())
+            .unwrap_or_default();
+        assert_eq!(after_redo, after_replace);
+    }
+
+    #[test]
+    fn multi_cursor_ctrl_d_edits_all_occurrences_and_undoes_atomically() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.dispatch(Action::NewFile);
+        app.handle_event(Event::Paste(
+            "let count = 1;\nlet x = count + count;".to_string(),
+        ));
+        app.dispatch(Action::MoveDocStart { select: false });
+        // Put cursor on `count` (col 4).
+        if let Some(doc) = app.editor.active_doc_mut() {
+            doc.cursor = crate::features::editor::buffer::Position::new(0, 5);
+        }
+
+        // 1st Ctrl+D selects `count`, 2nd & 3rd add multi-cursors on the next two `count`s.
+        app.dispatch(Action::SelectWord);
+        app.dispatch(Action::SelectWord);
+        app.dispatch(Action::SelectWord);
+        assert_eq!(
+            app.editor
+                .active_doc()
+                .map(|d| d.extra_cursors.len())
+                .unwrap_or(0),
+            2
+        );
+
+        // Render with multiple cursors visible (no panic).
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal
+            .draw(|f| app.render(f))
+            .expect("multi-cursor render");
+
+        // Replace all 3 occurrences simultaneously by typing `total`.
+        app.handle_event(Event::Paste("total".to_string()));
+        let edited = app
+            .editor
+            .active_doc()
+            .map(|d| d.rope.to_string())
+            .unwrap_or_default();
+        assert_eq!(edited, "let total = 1;\nlet x = total + total;");
+
+        // Single Undo reverts all 3 cursors at once.
+        app.dispatch(Action::Undo);
+        let reverted = app
+            .editor
+            .active_doc()
+            .map(|d| d.rope.to_string())
+            .unwrap_or_default();
+        assert_eq!(reverted, "let count = 1;\nlet x = count + count;");
+
+        // Esc clears extra cursors.
+        app.dispatch(Action::ClearExtraCursors);
+        assert!(
+            app.editor
+                .active_doc()
+                .is_some_and(|d| !d.has_extra_cursors())
+        );
+    }
+
+    #[test]
+    fn word_wrap_wraps_long_lines_and_maps_clicks_accurately() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.explorer.visible = false;
+        app.dispatch(Action::NewFile);
+        app.handle_event(Event::Paste("a".repeat(160)));
+        app.dispatch(Action::MoveDocStart { select: false });
+        app.dispatch(Action::ToggleWordWrap);
+        assert!(app.editor.word_wrap);
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("word wrap draw");
+
+        // Line 0 should wrap into at least 2 visual rows in `row_map`.
+        assert!(app.editor.geometry.row_map.len() >= 2);
+        assert_eq!(app.editor.geometry.row_map[0], (0, 0));
+        assert_eq!(app.editor.geometry.row_map[1].0, 0);
+        assert!(app.editor.geometry.row_map[1].1 > 40);
+
+        // Clicking on visual row 1 (wrapped continuation of line 0) maps to line 0 at col >= wrap offset.
+        let click_x = app.editor.geometry.text_area.x + app.editor.geometry.gutter_width + 5;
+        let click_y = app.editor.geometry.text_area.y + 1;
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: click_x,
+            row: click_y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let cur = app.editor.active_doc().map(|d| d.cursor).unwrap();
+        assert_eq!(cur.line, 0);
+        assert_eq!(cur.col, app.editor.geometry.row_map[1].1 + 5);
+    }
+
+    #[test]
+    fn split_editor_renders_two_panes_and_switches_focus() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.dispatch(Action::NewFile);
+        app.handle_event(Event::Paste("// pane A".to_string()));
+        app.dispatch(Action::NewFile);
+        app.handle_event(Event::Paste("// pane B".to_string()));
+        assert_eq!(app.editor.active, 1);
+
+        app.dispatch(Action::ToggleSplitEditor);
+        assert!(app.editor.split_open);
+
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("split draw");
+        assert!(app.editor.geometry.secondary_area.width > 20);
+
+        // Clicking inside secondary pane switches active doc to tab 0.
+        let sec = app.editor.geometry.secondary_area;
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sec.x + 4,
+            row: sec.y + 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.editor.active, 0);
+
+        // Switching back via shortcut Action::FocusOtherSplit returns to tab 1.
+        app.dispatch(Action::FocusOtherSplit);
+        assert_eq!(app.editor.active, 1);
+
+        // Toggling split off closes it cleanly.
+        app.dispatch(Action::ToggleSplitEditor);
+        assert!(!app.editor.split_open);
     }
 
     #[test]

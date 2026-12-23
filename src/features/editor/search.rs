@@ -139,11 +139,13 @@ impl FindReplaceState {
             return 0;
         }
         let count = self.matches.len();
-        // Replace from bottom to top so earlier line/col offsets remain valid.
+        // Group all replacements into ONE atomic Undo transaction, bottom-to-top so offsets stay valid.
         let snapshot = self.matches.clone();
+        doc.begin_undo_group();
         for m in snapshot.into_iter().rev() {
             doc.replace_span(m.line, m.start_col, m.end_col, &self.replacement);
         }
+        doc.end_undo_group();
         self.refresh(doc);
         count
     }

@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::features::blockchain::analyzer as web3_analyzer;
 use crate::features::diagnostics::{Diagnostic, Severity};
+use crate::shared::path::binary_exists;
 
 /// Dispatches fast language-appropriate linters (Bun/Oxlint/Biome/TSC, Cargo/Clippy, Go, Forge, JSON)
 /// plus instant Solana/Anchor & Solidity security rules when Blockchain Mode is active.
@@ -63,13 +64,6 @@ fn find_nearest_ancestor(start: &Path, marker: &str) -> Option<PathBuf> {
         current = dir.parent();
     }
     None
-}
-
-fn binary_exists(bin: &str) -> bool {
-    Command::new("which")
-        .arg(bin)
-        .output()
-        .is_ok_and(|o| o.status.success())
 }
 
 // ============================================================================

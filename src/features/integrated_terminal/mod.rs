@@ -17,6 +17,7 @@ pub struct IntegratedTerminal {
     pub visible: bool,
     pub height: u16,
     pub area: Rect,
+    pub scrollback_offset: usize,
     parser: Option<Arc<Mutex<vt100::Parser>>>,
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
@@ -38,6 +39,7 @@ impl IntegratedTerminal {
             visible: false,
             height: 12,
             area: Rect::default(),
+            scrollback_offset: 0,
             parser: None,
             writer: None,
             master: None,
@@ -147,10 +149,43 @@ impl IntegratedTerminal {
         }
     }
 
+    pub fn scroll_up(&mut self, lines: usize) {
+        if let Some(parser) = &self.parser
+            && let Ok(mut guard) = parser.lock()
+        {
+            let target = self.scrollback_offset.saturating_add(lines).min(500);
+            guard.set_scrollback(target);
+            self.scrollback_offset = guard.screen().scrollback();
+        }
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        if let Some(parser) = &self.parser
+            && let Ok(mut guard) = parser.lock()
+        {
+            let target = self.scrollback_offset.saturating_sub(lines);
+            guard.set_scrollback(target);
+            self.scrollback_offset = guard.screen().scrollback();
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        if self.scrollback_offset == 0 {
+            return;
+        }
+        self.scrollback_offset = 0;
+        if let Some(parser) = &self.parser
+            && let Ok(mut guard) = parser.lock()
+        {
+            guard.set_scrollback(0);
+        }
+    }
+
     pub fn send_key(&mut self, event: KeyEvent) {
         if event.kind == KeyEventKind::Release {
             return;
         }
+        self.scroll_to_bottom();
         let bytes = encode_key_event(event);
         if bytes.is_empty() {
             return;
@@ -222,5 +257,31 @@ fn encode_key_event(event: KeyEvent) -> Vec<u8> {
             out
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrollback_navigates_history_and_snaps_back_to_live() {
+        let mut term = IntegratedTerminal::new();
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(10, 40, 500)));
+        {
+            let mut guard = parser.lock().expect("lock");
+            for i in 1..=60 {
+                guard.process(format!("line {i}\r\n").as_bytes());
+            }
+        }
+        term.parser = Some(parser);
+
+        assert_eq!(term.scrollback_offset, 0);
+        term.scroll_up(15);
+        assert_eq!(term.scrollback_offset, 15);
+        term.scroll_down(5);
+        assert_eq!(term.scrollback_offset, 10);
+        term.scroll_to_bottom();
+        assert_eq!(term.scrollback_offset, 0);
     }
 }

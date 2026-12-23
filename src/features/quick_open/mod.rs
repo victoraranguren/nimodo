@@ -2,7 +2,11 @@ pub mod view;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
 
+use fancy_regex::RegexBuilder;
 use ignore::WalkBuilder;
 
 use crate::shared::fuzzy::{FuzzyMatch, fuzzy_match};
@@ -32,18 +36,31 @@ pub enum SearchModalMode {
     GlobalSearch,
 }
 
-/// Telescope + VS Code style fuzzy file finder (`Ctrl+P`) & workspace text grep (`Ctrl+Shift+F`)
-/// with live syntax-highlighted file preview.
+struct GrepBatch {
+    run_id: u64,
+    hits: Vec<GlobalSearchHit>,
+    error: Option<String>,
+}
+
+/// Telescope + VS Code style fuzzy file finder (`Ctrl+P`) & async cancelable workspace grep (`Ctrl+Shift+F`)
+/// with optional Regex (`Alt+R`) and live syntax-highlighted file preview.
 pub struct QuickOpenState {
     pub open: bool,
     pub mode: SearchModalMode,
     pub query: String,
+    pub regex_mode: bool,
+    pub regex_error: Option<String>,
+    pub searching: bool,
     pub selected: usize,
     pub scroll: usize,
-    all_files: Vec<(PathBuf, String)>,
+    all_files: Arc<Vec<(PathBuf, String)>>,
     pub file_results: Vec<QuickOpenMatch>,
     pub grep_results: Vec<GlobalSearchHit>,
     preview_cache: Option<(PathBuf, String)>,
+    run_counter: Arc<AtomicU64>,
+    grep_tx: mpsc::Sender<GrepBatch>,
+    grep_rx: mpsc::Receiver<GrepBatch>,
+    dirty: Arc<AtomicBool>,
 }
 
 impl Default for QuickOpenState {
@@ -54,16 +71,54 @@ impl Default for QuickOpenState {
 
 impl QuickOpenState {
     pub fn new() -> Self {
+        let (grep_tx, grep_rx) = mpsc::channel();
         Self {
             open: false,
             mode: SearchModalMode::QuickOpen,
             query: String::new(),
+            regex_mode: false,
+            regex_error: None,
+            searching: false,
             selected: 0,
             scroll: 0,
-            all_files: Vec::new(),
+            all_files: Arc::new(Vec::new()),
             file_results: Vec::new(),
             grep_results: Vec::new(),
             preview_cache: None,
+            run_counter: Arc::new(AtomicU64::new(0)),
+            grep_tx,
+            grep_rx,
+            dirty: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn poll_grep(&mut self) -> bool {
+        let current_id = self.run_counter.load(Ordering::Acquire);
+        let mut latest: Option<GrepBatch> = None;
+        while let Ok(batch) = self.grep_rx.try_recv() {
+            if batch.run_id == current_id {
+                latest = Some(batch);
+            }
+        }
+        let Some(batch) = latest else {
+            return false;
+        };
+        self.searching = false;
+        self.regex_error = batch.error;
+        self.grep_results = batch.hits;
+        self.selected = 0;
+        self.scroll = 0;
+        true
+    }
+
+    pub fn toggle_regex_mode(&mut self) {
+        self.regex_mode = !self.regex_mode;
+        if self.mode == SearchModalMode::GlobalSearch {
+            self.refresh_results();
         }
     }
 
@@ -71,6 +126,8 @@ impl QuickOpenState {
         self.open = true;
         self.mode = SearchModalMode::QuickOpen;
         self.query.clear();
+        self.regex_error = None;
+        self.searching = false;
         self.selected = 0;
         self.scroll = 0;
         self.index_workspace(root);
@@ -81,6 +138,7 @@ impl QuickOpenState {
         self.open = true;
         self.mode = SearchModalMode::GlobalSearch;
         self.query = initial_query.unwrap_or_default();
+        self.regex_error = None;
         self.selected = 0;
         self.scroll = 0;
         self.index_workspace(root);
@@ -89,10 +147,13 @@ impl QuickOpenState {
 
     pub fn close(&mut self) {
         self.open = false;
+        // Cancel any in-flight background grep immediately.
+        self.run_counter.fetch_add(1, Ordering::AcqRel);
+        self.searching = false;
     }
 
     fn index_workspace(&mut self, root: &Path) {
-        self.all_files.clear();
+        let mut files = Vec::new();
         let walker = WalkBuilder::new(root)
             .hidden(false)
             .git_ignore(true)
@@ -105,7 +166,7 @@ impl QuickOpenState {
             .build();
 
         for entry in walker.flatten() {
-            if self.all_files.len() >= MAX_INDEXED_FILES {
+            if files.len() >= MAX_INDEXED_FILES {
                 break;
             }
             if entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -115,10 +176,11 @@ impl QuickOpenState {
                     .unwrap_or(&abs)
                     .to_string_lossy()
                     .into_owned();
-                self.all_files.push((abs, rel));
+                files.push((abs, rel));
             }
         }
-        self.all_files.sort_by(|a, b| a.1.cmp(&b.1));
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        self.all_files = Arc::new(files);
     }
 
     pub fn refresh_results(&mut self) {
@@ -126,13 +188,13 @@ impl QuickOpenState {
         self.scroll = 0;
         match self.mode {
             SearchModalMode::QuickOpen => self.refresh_fuzzy_files(),
-            SearchModalMode::GlobalSearch => self.refresh_global_grep(),
+            SearchModalMode::GlobalSearch => self.trigger_async_grep(),
         }
     }
 
     fn refresh_fuzzy_files(&mut self) {
         self.file_results.clear();
-        for (abs, rel) in &self.all_files {
+        for (abs, rel) in self.all_files.iter() {
             if let Some(m) = fuzzy_match(&self.query, rel) {
                 self.file_results.push(QuickOpenMatch {
                     abs_path: abs.clone(),
@@ -152,39 +214,36 @@ impl QuickOpenState {
         self.file_results.truncate(200);
     }
 
-    fn refresh_global_grep(&mut self) {
-        self.grep_results.clear();
-        let needle = self.query.trim().to_lowercase();
-        if needle.len() < 2 {
+    fn trigger_async_grep(&mut self) {
+        let run_id = self.run_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        let query_trimmed = self.query.trim().to_string();
+        if query_trimmed.len() < 2 {
+            self.grep_results.clear();
+            self.regex_error = None;
+            self.searching = false;
             return;
         }
 
-        for (abs, rel) in &self.all_files {
-            if self.grep_results.len() >= MAX_GREP_RESULTS {
-                break;
+        self.searching = true;
+        self.regex_error = None;
+
+        let files = Arc::clone(&self.all_files);
+        let counter = Arc::clone(&self.run_counter);
+        let tx = self.grep_tx.clone();
+        let dirty = Arc::clone(&self.dirty);
+        let use_regex = self.regex_mode;
+
+        thread::spawn(move || {
+            let (hits, error) = execute_grep(&files, &query_trimmed, use_regex, &counter, run_id);
+            if counter.load(Ordering::Acquire) == run_id {
+                let _ = tx.send(GrepBatch {
+                    run_id,
+                    hits,
+                    error,
+                });
+                dirty.store(true, Ordering::Release);
             }
-            if let Ok(meta) = fs::metadata(abs)
-                && meta.len() > MAX_GREP_FILE_BYTES
-            {
-                continue;
-            }
-            let Ok(content) = fs::read_to_string(abs) else {
-                continue;
-            };
-            for (idx, line) in content.lines().enumerate() {
-                if line.to_lowercase().contains(&needle) {
-                    self.grep_results.push(GlobalSearchHit {
-                        abs_path: abs.clone(),
-                        rel_path: rel.clone(),
-                        line_number: idx + 1,
-                        line_preview: line.trim().to_string(),
-                    });
-                    if self.grep_results.len() >= MAX_GREP_RESULTS {
-                        break;
-                    }
-                }
-            }
-        }
+        });
     }
 
     pub fn result_len(&self) -> usize {
@@ -228,12 +287,113 @@ impl QuickOpenState {
         if !cached_matches {
             let content = fs::read_to_string(&path)
                 .unwrap_or_else(|_| "<binary or unreadable file>".to_string());
-            // Keep preview read bounded so huge files stay snappy.
             let truncated: String = content.lines().take(300).collect::<Vec<_>>().join("\n");
             self.preview_cache = Some((path.clone(), truncated));
         }
         self.preview_cache
             .as_ref()
             .map(|(p, text)| (p.clone(), text.clone(), focus_line))
+    }
+}
+
+fn execute_grep(
+    files: &[(PathBuf, String)],
+    query: &str,
+    regex_mode: bool,
+    counter: &AtomicU64,
+    run_id: u64,
+) -> (Vec<GlobalSearchHit>, Option<String>) {
+    let compiled_regex = if regex_mode {
+        match RegexBuilder::new(query).case_insensitive(true).build() {
+            Ok(re) => Some(re),
+            Err(e) => {
+                return (Vec::new(), Some(format!("Invalid regex: {e}")));
+            }
+        }
+    } else {
+        None
+    };
+
+    let needle_lower = query.to_lowercase();
+    let mut hits = Vec::new();
+
+    for (abs, rel) in files {
+        if counter.load(Ordering::Relaxed) != run_id || hits.len() >= MAX_GREP_RESULTS {
+            break;
+        }
+        if let Ok(meta) = fs::metadata(abs)
+            && meta.len() > MAX_GREP_FILE_BYTES
+        {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(abs) else {
+            continue;
+        };
+        for (idx, line) in content.lines().enumerate() {
+            let matched = if let Some(re) = &compiled_regex {
+                re.is_match(line).unwrap_or(false)
+            } else {
+                line.to_lowercase().contains(&needle_lower)
+            };
+            if matched {
+                hits.push(GlobalSearchHit {
+                    abs_path: abs.clone(),
+                    rel_path: rel.clone(),
+                    line_number: idx + 1,
+                    line_preview: line.trim().to_string(),
+                });
+                if hits.len() >= MAX_GREP_RESULTS {
+                    break;
+                }
+            }
+        }
+    }
+
+    (hits, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn async_global_grep_supports_plain_and_regex_modes() {
+        let dir = std::env::temp_dir().join(format!("vcode_grep_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join("Vault.sol"),
+            "contract Vault {\n    uint256 public total_01;\n    uint256 public total_99;\n}\n",
+        )
+        .expect("write");
+
+        let mut qo = QuickOpenState::new();
+        qo.open_global_search(&dir, Some("total_\\d+".to_string()));
+        qo.toggle_regex_mode();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if qo.take_dirty() && qo.poll_grep() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(qo.regex_error.is_none());
+        assert_eq!(qo.grep_results.len(), 2);
+
+        // Invalid regex surfaces clean error without crashing.
+        qo.query = "[unclosed".to_string();
+        qo.refresh_results();
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 {
+            if qo.take_dirty() && qo.poll_grep() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(qo.regex_error.is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

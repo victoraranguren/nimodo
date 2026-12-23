@@ -25,6 +25,94 @@ pub fn analyze_source(
     }
 }
 
+/// Strips line comments (`//`), multi-line block comments (`/* ... */`, including nested Rust blocks),
+/// and string literals (`"..."`) while preserving exact 1:1 line indices so static rules never trigger
+/// false positives on comments or string messages.
+fn strip_comments_and_strings(content: &str, nested_block_comments: bool) -> Vec<String> {
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut in_line_comment = false;
+    let mut in_double_str = false;
+    let mut escape = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            in_line_comment = false;
+            escape = false;
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if in_line_comment {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if nested_block_comments && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                out.push_str("  ");
+                i += 2;
+                continue;
+            }
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                out.push_str("  ");
+                i += 2;
+                continue;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if in_double_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_double_str = false;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            out.push_str("  ");
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            out.push_str("  ");
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_double_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        // Preserve multi-byte UTF-8 safely.
+        if let Some(ch) = content[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+
+    out.lines().map(ToString::to_string).collect()
+}
+
 // ============================================================================
 // Solana / Anchor Static Security & Account Rent Analyzer
 // ============================================================================
@@ -45,21 +133,37 @@ fn analyze_solana_rust(
 
     let mut findings = Vec::new();
     let mut layouts = Vec::new();
-    let lines: Vec<&str> = content.lines().collect();
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let code_lines = strip_comments_and_strings(content, true);
 
-    let mut in_test_module = false;
+    let mut pending_cfg_test = false;
+    let mut test_brace_depth = 0i32;
     let mut in_accounts_struct = false;
     let mut accounts_brace_depth = 0i32;
 
-    for (idx, raw_line) in lines.iter().enumerate() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("//") {
+    for (idx, code_line) in code_lines.iter().enumerate() {
+        let trimmed = code_line.trim();
+        let raw_line = raw_lines.get(idx).copied().unwrap_or("");
+        if trimmed.is_empty() {
             continue;
         }
+
+        // Scope-aware `#[cfg(test)] mod tests { ... }` skipping so code AFTER test blocks is still audited!
         if trimmed.contains("#[cfg(test)]") {
-            in_test_module = true;
+            pending_cfg_test = true;
+            continue;
         }
-        if in_test_module {
+        let open_braces = trimmed.matches('{').count() as i32;
+        let close_braces = trimmed.matches('}').count() as i32;
+        if pending_cfg_test {
+            if open_braces > 0 {
+                test_brace_depth = open_braces - close_braces;
+                pending_cfg_test = false;
+            }
+            continue;
+        }
+        if test_brace_depth > 0 {
+            test_brace_depth += open_braces - close_braces;
             continue;
         }
 
@@ -69,14 +173,13 @@ fn analyze_solana_rust(
             accounts_brace_depth = 0;
         }
         if in_accounts_struct {
-            accounts_brace_depth += trimmed.matches('{').count() as i32;
-            accounts_brace_depth -= trimmed.matches('}').count() as i32;
+            accounts_brace_depth += open_braces - close_braces;
         }
 
         // SOL-001: AccountInfo / UncheckedAccount without `/// CHECK:` comment above.
         if (trimmed.contains("AccountInfo<") || trimmed.contains("UncheckedAccount<"))
             && !trimmed.starts_with("use ")
-            && !has_nearby_check_comment(&lines, idx)
+            && !has_nearby_check_comment(&raw_lines, idx)
         {
             findings.push(SecurityFinding {
                 path: path.to_path_buf(),
@@ -210,7 +313,7 @@ fn analyze_solana_rust(
         }
 
         // SOL-007: PDA `seeds = [...]` without `bump` constraint nearby.
-        if trimmed.contains("seeds =") && !has_nearby_token(&lines, idx, "bump", 4) {
+        if trimmed.contains("seeds =") && !has_nearby_token_owned(&code_lines, idx, "bump", 5) {
             findings.push(SecurityFinding {
                 path: path.to_path_buf(),
                 line: idx,
@@ -226,12 +329,12 @@ fn analyze_solana_rust(
 
         // Inline Anchor `#[account]` byte size + Rent exempt calculator!
         if (trimmed == "#[account]" || trimmed.starts_with("#[account("))
-            && let Some(layout) = parse_anchor_account_struct(path, &lines, idx)
+            && let Some(layout) = parse_anchor_account_struct(path, &code_lines, idx)
         {
             layouts.push(layout);
         }
 
-        if in_accounts_struct && accounts_brace_depth <= 0 && trimmed.contains('}') {
+        if in_accounts_struct && accounts_brace_depth <= 0 && close_braces > 0 {
             in_accounts_struct = false;
         }
     }
@@ -241,7 +344,7 @@ fn analyze_solana_rust(
 
 fn parse_anchor_account_struct(
     path: &Path,
-    lines: &[&str],
+    lines: &[String],
     attr_line: usize,
 ) -> Option<AccountLayoutReport> {
     // Look ahead up to 5 lines for `pub struct Name {`.
@@ -273,7 +376,7 @@ fn parse_anchor_account_struct(
         if t.starts_with('}') {
             break;
         }
-        if t.starts_with("//") || t.starts_with('#') || !t.contains(':') {
+        if t.is_empty() || t.starts_with('#') || !t.contains(':') {
             continue;
         }
         if let Some((_, ty_raw)) = t.split_once(':') {
@@ -344,11 +447,13 @@ fn analyze_solidity(
 ) -> (Vec<SecurityFinding>, Vec<AccountLayoutReport>) {
     let mut findings = Vec::new();
     let mut layouts = Vec::new();
-    let lines: Vec<&str> = content.lines().collect();
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let code_lines = strip_comments_and_strings(content, false);
 
-    for (idx, raw_line) in lines.iter().enumerate() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
+    for (idx, code_line) in code_lines.iter().enumerate() {
+        let trimmed = code_line.trim();
+        let raw_line = raw_lines.get(idx).copied().unwrap_or("");
+        if trimmed.is_empty() {
             continue;
         }
 
@@ -476,7 +581,7 @@ fn analyze_solidity(
         // Inline Solidity Contract Storage Slot Packing Lens!
         if (trimmed.starts_with("contract ") || trimmed.starts_with("abstract contract "))
             && trimmed.contains('{')
-            && let Some(layout) = analyze_solidity_contract_storage(path, &lines, idx)
+            && let Some(layout) = analyze_solidity_contract_storage(path, &code_lines, idx)
         {
             layouts.push(layout);
         }
@@ -487,7 +592,7 @@ fn analyze_solidity(
 
 fn analyze_solidity_contract_storage(
     path: &Path,
-    lines: &[&str],
+    lines: &[String],
     contract_line: usize,
 ) -> Option<AccountLayoutReport> {
     let header = lines[contract_line].trim();
@@ -506,21 +611,26 @@ fn analyze_solidity_contract_storage(
     let mut var_sizes: Vec<usize> = Vec::new();
     for line in lines.iter().skip(contract_line) {
         let t = line.trim();
+        let prev_depth = depth;
         depth += t.matches('{').count() as i32;
         depth -= t.matches('}').count() as i32;
         if depth <= 0 && !t.starts_with("contract ") && !t.starts_with("abstract contract ") {
             break;
         }
-        if depth != 1 {
+        // Only inspect top-level contract state declarations (ignore nested structs/enums/functions).
+        if prev_depth != 1 || depth != 1 {
             continue;
         }
-        if t.starts_with("//")
+        if t.is_empty()
             || t.starts_with("function ")
             || t.starts_with("event ")
             || t.starts_with("error ")
             || t.starts_with("modifier ")
             || t.starts_with("constructor")
+            || t.starts_with("struct ")
+            || t.starts_with("enum ")
             || t.starts_with("using ")
+            || t.starts_with("type ")
             || t.contains(" constant ")
             || t.contains(" immutable ")
             || !t.ends_with(';')
@@ -605,7 +715,7 @@ fn has_nearby_check_comment(lines: &[&str], idx: usize) -> bool {
         .any(|l| l.contains("CHECK:") || l.contains("check:"))
 }
 
-fn has_nearby_token(lines: &[&str], idx: usize, token: &str, radius: usize) -> bool {
+fn has_nearby_token_owned(lines: &[String], idx: usize, token: &str, radius: usize) -> bool {
     let start = idx.saturating_sub(radius);
     let end = (idx + radius + 1).min(lines.len());
     lines[start..end].iter().any(|l| l.contains(token))
@@ -672,5 +782,51 @@ contract Treasury {
         // bool(1), uint256(32), address(20) -> 3 slots, packable to 2 slots!
         assert!(layouts[0].summary.contains("3 slot(s)"));
         assert!(layouts[0].optimization_hint.is_some());
+    }
+
+    #[test]
+    fn ignores_comments_strings_and_nested_structs_in_web3_analyzer() {
+        let sol = r#"
+pragma solidity 0.8.28;
+/*
+ * Warning docs: never use tx.origin or selfdestruct(addr) or delegatecall(data)
+ */
+contract SafeVault {
+    struct Meta {
+        bool flag;
+        uint256 big;
+        address who;
+    }
+    uint256 public total;
+    string public note = "avoid tx.origin and .call(";
+}
+"#;
+        let (findings, layouts) = analyze_source(&PathBuf::from("src/SafeVault.sol"), sol);
+        assert!(
+            findings.is_empty(),
+            "comments and strings must not trigger false positives: {findings:?}"
+        );
+        // Only `total` (32B) and `note` (32B) are top-level state vars (struct Meta fields ignored).
+        assert_eq!(layouts.len(), 1);
+        assert!(layouts[0].summary.contains("2 slot(s)"));
+        assert!(layouts[0].optimization_hint.is_none());
+
+        // Rust: `#[cfg(test)] mod tests { ... }` skipped, but code AFTER it is still audited!
+        let rs = r#"
+use anchor_lang::prelude::*;
+#[cfg(test)]
+mod tests {
+    fn ok_in_test() { let _ = Some(1).unwrap(); }
+}
+pub fn prod_handler() {
+    /* .unwrap() inside block comment ignored */
+    let _msg = ".unwrap() inside string ignored";
+    let _boom = Some(42).unwrap();
+}
+"#;
+        let (rs_findings, _) = analyze_source(&PathBuf::from("programs/lib.rs"), rs);
+        assert_eq!(rs_findings.len(), 1);
+        assert_eq!(rs_findings[0].rule_id, "SOL-003");
+        assert_eq!(rs_findings[0].line, 9);
     }
 }
