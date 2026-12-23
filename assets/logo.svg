@@ -14,10 +14,7 @@
   <!-- Outer architectural block container -->
   <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#blockFrame)" stroke="url(#blockStroke)" stroke-width="4.5"/>
 
-  <!-- Subtle inner technical recess frame -->
-  <rect x="18" y="18" width="92" height="92" rx="15" stroke="#262D47" stroke-width="1.5"/>
-
-  <!-- Diagonal white geometric squares centered cleanly inside the block -->
-  <rect x="32" y="64" width="32" height="32" rx="5" fill="#FFFFFF"/>
-  <rect x="68" y="32" width="28" height="28" rx="4.5" fill="#FFFFFF"/>
+  <!-- Two equal white geometric squares arranged symmetrically along the diagonal -->
+  <rect x="30" y="66" width="32" height="32" rx="5" fill="#FFFFFF"/>
+  <rect x="66" y="30" width="32" height="32" rx="5" fill="#FFFFFF"/>
 </svg>
