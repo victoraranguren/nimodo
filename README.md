@@ -8,6 +8,7 @@
 </p>
 
 <p align="center">
+  <a href="https://nimodo.vercel.app">Website</a> ·
   <a href="#installation">Install</a> ·
   <a href="https://github.com/victoraranguren/nimodo/releases">Releases</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
