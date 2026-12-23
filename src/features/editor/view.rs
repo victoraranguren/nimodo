@@ -279,8 +279,10 @@ fn render_code_canvas(
         // Format: ` ` + git_sign(1) + ` ` + line_num(digits) + ` │ `
         (lc, (digits + 5) as u16)
     };
+    let show_scrollbar = line_count > visible_height && area.width > gutter_width + 4;
+    let scrollbar_w: u16 = if show_scrollbar { 1 } else { 0 };
     editor.geometry.gutter_width = gutter_width;
-    let code_width = area.width.saturating_sub(gutter_width) as usize;
+    let code_width = area.width.saturating_sub(gutter_width + scrollbar_w) as usize;
 
     let (scroll_y, scroll_x, cursor, selection, bracket_pair, git_diffs, end_line) = {
         let doc = editor.active_doc_mut()?;
@@ -542,17 +544,56 @@ fn render_code_canvas(
         rendered_lines.push(Line::from(spans));
     }
 
+    let canvas_rect = Rect::new(
+        area.x,
+        area.y,
+        area.width.saturating_sub(scrollbar_w),
+        area.height,
+    );
     let canvas = Paragraph::new(rendered_lines).style(Style::default().bg(theme.bg));
-    frame.render_widget(canvas, area);
+    frame.render_widget(canvas, canvas_rect);
 
-    if focused && !editor.find.open {
-        let rel_y = cursor.line.saturating_sub(scroll_y);
-        let rel_x = cursor.col.saturating_sub(scroll_x);
-        if rel_y < visible_height && rel_x <= code_width {
-            let cx = area.x + gutter_width + rel_x as u16;
-            let cy = area.y + rel_y as u16;
-            return Some((cx.min(area.x + area.width.saturating_sub(1)), cy));
-        }
+    if show_scrollbar {
+        let sb_rect = Rect::new(
+            area.x + area.width.saturating_sub(1),
+            area.y,
+            1,
+            area.height,
+        );
+        let thumb_h =
+            ((visible_height * visible_height) / line_count.max(1)).clamp(1, visible_height);
+        let max_scroll = line_count.saturating_sub(1).max(1);
+        let max_top = visible_height.saturating_sub(thumb_h);
+        let thumb_top = (scroll_y * max_top) / max_scroll;
+        let sb_lines: Vec<Line> = (0..visible_height)
+            .map(|r| {
+                let in_thumb = r >= thumb_top && r < thumb_top + thumb_h;
+                Line::from(Span::styled(
+                    if in_thumb { "┃" } else { "│" },
+                    Style::default()
+                        .fg(if in_thumb { theme.accent } else { theme.border })
+                        .bg(theme.bg),
+                ))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(sb_lines), sb_rect);
+    }
+
+    if focused
+        && !editor.find.open
+        && cursor.line >= scroll_y
+        && cursor.line < scroll_y + visible_height
+        && cursor.col >= scroll_x
+        && cursor.col <= scroll_x + code_width
+    {
+        let rel_y = cursor.line - scroll_y;
+        let rel_x = cursor.col - scroll_x;
+        let cx = area.x + gutter_width + rel_x as u16;
+        let cy = area.y + rel_y as u16;
+        return Some((
+            cx.min(canvas_rect.x + canvas_rect.width.saturating_sub(1)),
+            cy,
+        ));
     }
     None
 }

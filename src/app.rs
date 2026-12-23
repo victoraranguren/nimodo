@@ -1083,7 +1083,7 @@ impl App {
                 {
                     self.diagnostics.move_up();
                 } else if let Some(doc) = self.editor.active_doc_mut() {
-                    doc.scroll_y = doc.scroll_y.saturating_sub(3);
+                    doc.scroll_viewport_by(-4);
                 }
             }
             MouseEventKind::ScrollDown => {
@@ -1098,8 +1098,7 @@ impl App {
                 {
                     self.diagnostics.move_down();
                 } else if let Some(doc) = self.editor.active_doc_mut() {
-                    let max_scroll = doc.line_count().saturating_sub(1);
-                    doc.scroll_y = (doc.scroll_y + 3).min(max_scroll);
+                    doc.scroll_viewport_by(4);
                 }
             }
             _ => {}
@@ -1483,6 +1482,7 @@ impl App {
         let Some(doc) = self.editor.active_doc_mut() else {
             return;
         };
+        doc.follow_cursor = true;
 
         match action {
             Action::InsertChar(ch) => doc.insert_char(ch),
@@ -1653,5 +1653,72 @@ mod tests {
         let backend = TestBackend::new(30, 10);
         let mut terminal = Terminal::new(backend).expect("tiny backend init");
         terminal.draw(|f| app.render(f)).expect("tiny render");
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_freely_past_hundreds_of_lines_without_snapping_back() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::TokyoNight),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.dispatch(Action::NewFile);
+
+        let big_file: String = (1..=450)
+            .map(|i| format!("let line_{i} = {i};\n"))
+            .collect();
+        app.handle_event(Event::Paste(big_file));
+        app.dispatch(Action::MoveDocStart { select: false });
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("initial draw");
+
+        // Scroll down 60 ticks (240 lines) via mouse wheel while cursor stays on line 0.
+        for _ in 0..60 {
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 60,
+                row: 12,
+                modifiers: KeyModifiers::NONE,
+            }));
+            terminal.draw(|f| app.render(f)).expect("scroll down draw");
+        }
+
+        let scrolled_y = app.editor.active_doc().map(|d| d.scroll_y).unwrap_or(0);
+        assert_eq!(
+            scrolled_y, 240,
+            "viewport must stay at line 240 without snapping back"
+        );
+
+        // Now scroll back up 35 ticks (140 lines -> line 100).
+        for _ in 0..35 {
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 60,
+                row: 12,
+                modifiers: KeyModifiers::NONE,
+            }));
+            terminal.draw(|f| app.render(f)).expect("scroll up draw");
+        }
+        let scrolled_back = app.editor.active_doc().map(|d| d.scroll_y).unwrap_or(0);
+        assert_eq!(
+            scrolled_back, 100,
+            "viewport must scroll smoothly back up to line 100"
+        );
+
+        // Pressing a keyboard navigation key re-enables follow_cursor cleanly.
+        app.dispatch(Action::MoveDown { select: false });
+        terminal
+            .draw(|f| app.render(f))
+            .expect("follow cursor draw");
+        let after_key = app.editor.active_doc().map(|d| d.scroll_y).unwrap_or(999);
+        assert!(
+            after_key <= 5,
+            "typing/navigating should bring viewport back to cursor"
+        );
     }
 }

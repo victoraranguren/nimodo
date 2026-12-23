@@ -31,6 +31,7 @@ pub struct Document {
     pub preferred_col: Option<usize>,
     pub scroll_y: usize,
     pub scroll_x: usize,
+    pub follow_cursor: bool,
     pub tab_size: usize,
     pub history: EditHistory,
     pub version: u64,
@@ -49,6 +50,7 @@ impl Document {
             preferred_col: None,
             scroll_y: 0,
             scroll_x: 0,
+            follow_cursor: true,
             tab_size: 4,
             history: EditHistory::new(),
             version: 0,
@@ -73,6 +75,7 @@ impl Document {
             preferred_col: None,
             scroll_y: 0,
             scroll_x: 0,
+            follow_cursor: true,
             tab_size,
             history: EditHistory::new(),
             version: 0,
@@ -104,6 +107,7 @@ impl Document {
             preferred_col: None,
             scroll_y: 0,
             scroll_x: 0,
+            follow_cursor: true,
             tab_size,
             history: EditHistory::new(),
             version: 0,
@@ -269,6 +273,7 @@ impl Document {
         self.cursor = self.char_idx_to_pos(new_idx);
         self.anchor = None;
         self.preferred_col = None;
+        self.follow_cursor = true;
         self.version = self.version.wrapping_add(1);
 
         self.history.push(
@@ -712,6 +717,7 @@ impl Document {
         self.cursor = self.clamp_pos(delta.cursor_before);
         self.anchor = delta.anchor_before.map(|p| self.clamp_pos(p));
         self.preferred_col = None;
+        self.follow_cursor = true;
         self.version = self.version.wrapping_add(1);
         true
     }
@@ -730,6 +736,7 @@ impl Document {
         self.cursor = self.clamp_pos(delta.cursor_after);
         self.anchor = delta.anchor_after.map(|p| self.clamp_pos(p));
         self.preferred_col = None;
+        self.follow_cursor = true;
         self.version = self.version.wrapping_add(1);
         true
     }
@@ -936,6 +943,7 @@ impl Document {
         self.anchor = None;
         self.cursor = Position::new(line, 0);
         self.preferred_col = None;
+        self.follow_cursor = true;
     }
 
     pub fn set_cursor_from_click(&mut self, line: usize, col: usize, extend_selection: bool) {
@@ -948,9 +956,27 @@ impl Document {
         }
         self.cursor = self.clamp_pos(Position::new(line, col));
         self.preferred_col = None;
+        self.follow_cursor = true;
+    }
+
+    pub fn scroll_viewport_by(&mut self, delta: isize) {
+        self.follow_cursor = false;
+        let max_scroll = self.line_count().saturating_sub(1);
+        if delta < 0 {
+            self.scroll_y = self.scroll_y.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.scroll_y = self.scroll_y.saturating_add(delta as usize).min(max_scroll);
+        }
     }
 
     pub fn ensure_cursor_visible(&mut self, viewport_height: usize, viewport_width: usize) {
+        if !self.follow_cursor {
+            let max_scroll = self.line_count().saturating_sub(1);
+            if self.scroll_y > max_scroll {
+                self.scroll_y = max_scroll;
+            }
+            return;
+        }
         if viewport_height > 0 {
             let margin = 3.min(viewport_height / 3);
             if self.cursor.line < self.scroll_y.saturating_add(margin) {

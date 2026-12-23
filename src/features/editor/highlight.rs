@@ -79,7 +79,9 @@ impl SyntaxHighlighter {
             .is_none_or(|lines| lines.len() < target_len);
 
         if needs_more {
-            let lines = self.compute_lines(doc, theme_name, target_len, default_fg);
+            // Chunk ahead by 400 lines so scrolling smoothly across 100/500/2000+ line files never stutters.
+            let chunk_len = (target_len + 400).min(doc.line_count());
+            let lines = self.compute_lines(doc, theme_name, chunk_len, default_fg);
             self.cache.insert(key.clone(), lines);
         }
 
