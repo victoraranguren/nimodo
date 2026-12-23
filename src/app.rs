@@ -2703,10 +2703,8 @@ impl App {
                     self.status.notify("Nothing to undo", ToastKind::Info);
                 }
             }
-            Action::Redo => {
-                if !doc.redo() {
-                    self.status.notify("Nothing to redo", ToastKind::Info);
-                }
+            Action::Redo if !doc.redo() => {
+                self.status.notify("Nothing to redo", ToastKind::Info);
             }
             _ => {}
         }

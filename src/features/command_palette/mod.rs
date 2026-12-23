@@ -496,7 +496,7 @@ impl CommandPaletteState {
         }
         if !self.query.trim().is_empty() {
             self.filtered_icon_themes
-                .sort_by(|a, b| b.fuzzy.score.cmp(&a.fuzzy.score));
+                .sort_by_key(|a| std::cmp::Reverse(a.fuzzy.score));
         }
     }
 
@@ -547,7 +547,7 @@ impl CommandPaletteState {
         }
         if !self.query.trim().is_empty() {
             self.filtered_themes
-                .sort_by(|a, b| b.fuzzy.score.cmp(&a.fuzzy.score));
+                .sort_by_key(|a| std::cmp::Reverse(a.fuzzy.score));
         }
     }
 
@@ -595,7 +595,7 @@ impl CommandPaletteState {
         }
         if !self.query.trim().is_empty() {
             self.filtered
-                .sort_by(|a, b| b.fuzzy.score.cmp(&a.fuzzy.score));
+                .sort_by_key(|a| std::cmp::Reverse(a.fuzzy.score));
         }
     }
 
