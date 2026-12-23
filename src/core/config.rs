@@ -1,0 +1,118 @@
+use std::fs;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::theme::ThemeId;
+use crate::shared::icons::IconMode;
+
+/// Persisted user configuration saved in `~/.config/vcode/config.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserConfig {
+    pub theme: String,
+    pub custom_theme_path: Option<PathBuf>,
+    pub icon_mode: String,
+    #[serde(default = "default_true")]
+    pub error_lens: bool,
+    #[serde(default = "default_true")]
+    pub lint_on_save: bool,
+    #[serde(default)]
+    pub blockchain_mode: bool,
+    #[serde(default)]
+    pub installed_linters: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for UserConfig {
+    fn default() -> Self {
+        Self {
+            theme: "tokyo-night".to_string(),
+            custom_theme_path: None,
+            icon_mode: "nerd".to_string(),
+            error_lens: true,
+            lint_on_save: true,
+            blockchain_mode: false,
+            installed_linters: Vec::new(),
+        }
+    }
+}
+
+impl UserConfig {
+    pub fn config_dir() -> PathBuf {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("vcode")
+    }
+
+    pub fn extensions_dir() -> PathBuf {
+        Self::config_dir().join("extensions")
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let dir = Self::config_dir();
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(Self::config_path(), json);
+        }
+    }
+
+    pub fn theme_id(&self) -> ThemeId {
+        match self.theme.as_str() {
+            "dark-plus" => ThemeId::VsCodeDarkPlus,
+            "catppuccin" => ThemeId::CatppuccinMocha,
+            "dracula" => ThemeId::Dracula,
+            "gruvbox" => ThemeId::GruvboxDark,
+            _ => ThemeId::TokyoNight,
+        }
+    }
+
+    pub fn set_builtin_theme(&mut self, id: ThemeId) {
+        self.theme = match id {
+            ThemeId::TokyoNight => "tokyo-night",
+            ThemeId::VsCodeDarkPlus => "dark-plus",
+            ThemeId::CatppuccinMocha => "catppuccin",
+            ThemeId::Dracula => "dracula",
+            ThemeId::GruvboxDark => "gruvbox",
+        }
+        .to_string();
+        self.custom_theme_path = None;
+        self.save();
+    }
+
+    pub fn icon_mode(&self) -> IconMode {
+        match self.icon_mode.as_str() {
+            "unicode" => IconMode::Unicode,
+            "ascii" => IconMode::Ascii,
+            _ => IconMode::Nerd,
+        }
+    }
+
+    pub fn set_icon_mode(&mut self, mode: IconMode) {
+        self.icon_mode = match mode {
+            IconMode::Nerd => "nerd",
+            IconMode::Unicode => "unicode",
+            IconMode::Ascii => "ascii",
+        }
+        .to_string();
+        self.save();
+    }
+}

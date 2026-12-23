@@ -1,0 +1,1657 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+
+use crate::core::actions::Action;
+use crate::core::clipboard::ClipboardService;
+use crate::core::config::UserConfig;
+use crate::core::keymap::{map_editor_key, map_global_shortcut};
+use crate::core::theme::{Theme, ThemeId};
+use crate::features::blockchain::view::render_blockchain_modal;
+use crate::features::blockchain::{BlockchainState, WorkbenchMode};
+use crate::features::command_palette::view::render_overlay;
+use crate::features::command_palette::{CommandPaletteState, OverlayKind};
+use crate::features::diagnostics::DiagnosticsState;
+use crate::features::diagnostics::view::render_problems_panel;
+use crate::features::editor::view::render_editor;
+use crate::features::editor::{EditorState, WelcomeAction};
+use crate::features::explorer::view::{ACTIVITY_BAR_WIDTH, render_activity_bar, render_explorer};
+use crate::features::explorer::{ActivityIcon, ExplorerPromptKind, ExplorerState};
+use crate::features::extensions::view::render_extensions_modal;
+use crate::features::extensions::{ExtensionsState, load_vscode_theme_file};
+use crate::features::git::{GitState, compute_line_diffs};
+use crate::features::integrated_terminal::IntegratedTerminal;
+use crate::features::integrated_terminal::view::render_terminal;
+use crate::features::quick_open::QuickOpenState;
+use crate::features::quick_open::view::render_quick_open;
+use crate::features::status_bar::view::{StatusBarGeometry, render_status_bar};
+use crate::features::status_bar::{StatusBarState, ToastKind};
+use crate::shared::icons::IconMode;
+use crate::shared::rect_ext::contains_point;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Editor,
+    Explorer,
+    Terminal,
+    Problems,
+}
+
+impl Focus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Editor => "EDITOR",
+            Self::Explorer => "EXPLORER",
+            Self::Terminal => "TERMINAL",
+            Self::Problems => "PROBLEMS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottomPanelMode {
+    Hidden,
+    Terminal,
+    Problems,
+}
+
+pub struct App {
+    pub workspace_root: PathBuf,
+    pub focus: Focus,
+    pub config: UserConfig,
+    pub theme_id: ThemeId,
+    pub active_theme: Theme,
+    pub icon_mode: IconMode,
+    pub editor: EditorState,
+    pub explorer: ExplorerState,
+    pub quick_open: QuickOpenState,
+    pub palette: CommandPaletteState,
+    pub extensions: ExtensionsState,
+    pub blockchain: BlockchainState,
+    pub diagnostics: DiagnosticsState,
+    pub terminal: IntegratedTerminal,
+    pub bottom_panel: BottomPanelMode,
+    pub bottom_area: Rect,
+    pub git: GitState,
+    pub status: StatusBarState,
+    pub status_geom: StatusBarGeometry,
+    pub clipboard: ClipboardService,
+    pub should_quit: bool,
+    last_click: Option<(Instant, u16, u16, u8)>,
+    dragging_editor: bool,
+    last_ext_searched_query: String,
+}
+
+impl App {
+    pub fn new(
+        workspace_root: PathBuf,
+        initial_file: Option<PathBuf>,
+        theme_override: Option<ThemeId>,
+        icon_override: Option<IconMode>,
+        web3_override: Option<bool>,
+    ) -> Self {
+        let config = UserConfig::load();
+        let theme_id = theme_override.unwrap_or_else(|| config.theme_id());
+        let icon_mode = icon_override.unwrap_or_else(|| config.icon_mode());
+        let web3_enabled = web3_override.unwrap_or(config.blockchain_mode);
+
+        let mut editor = EditorState::new();
+        let active_theme = if theme_override.is_none()
+            && let Some(custom_path) = &config.custom_theme_path
+            && let Some((custom, syntect_opt)) = load_vscode_theme_file(custom_path, &config.theme)
+        {
+            if let Some(st) = syntect_opt {
+                editor
+                    .highlighter
+                    .register_theme(custom.syntect_theme.clone(), st);
+            }
+            custom
+        } else {
+            theme_id.palette()
+        };
+
+        let git = GitState::refresh(&workspace_root);
+        let explorer = ExplorerState::new(workspace_root.clone());
+        let extensions = ExtensionsState::new();
+        let mut palette = CommandPaletteState::new();
+        palette.sync_custom_themes(&extensions.installed_themes);
+        let mut blockchain = BlockchainState::new(if web3_enabled {
+            WorkbenchMode::Blockchain
+        } else {
+            WorkbenchMode::Standard
+        });
+        if blockchain.is_web3() {
+            blockchain.analyze_workspace(&workspace_root);
+        }
+
+        let mut app = Self {
+            workspace_root,
+            focus: Focus::Editor,
+            config,
+            theme_id,
+            active_theme,
+            icon_mode,
+            editor,
+            explorer,
+            quick_open: QuickOpenState::new(),
+            palette,
+            extensions,
+            blockchain,
+            diagnostics: DiagnosticsState::new(),
+            terminal: IntegratedTerminal::new(),
+            bottom_panel: BottomPanelMode::Hidden,
+            bottom_area: Rect::default(),
+            git,
+            status: StatusBarState::default(),
+            status_geom: StatusBarGeometry::default(),
+            clipboard: ClipboardService::new(),
+            should_quit: false,
+            last_click: None,
+            dragging_editor: false,
+            last_ext_searched_query: String::new(),
+        };
+
+        if let Some(file) = initial_file {
+            app.open_file(&file, None);
+        } else {
+            app.status.notify(
+                "Ctrl+P: Files · Ctrl+Shift+X: Open VSX · Ctrl+Shift+M: Problems · Ctrl+Q: Quit",
+                ToastKind::Info,
+            );
+        }
+        app
+    }
+
+    pub fn poll_background_dirty(&mut self) -> bool {
+        let mut dirty = self.terminal.take_dirty();
+
+        if self.diagnostics.take_dirty() {
+            dirty = true;
+            if let Some((runner, errs, warns)) = self.diagnostics.poll()
+                && !runner.is_empty()
+            {
+                let (msg, kind) = if errs > 0 {
+                    (
+                        format!("{runner}: {errs} error(s), {warns} warning(s) (Ctrl+Shift+M)"),
+                        ToastKind::Error,
+                    )
+                } else if warns > 0 {
+                    (
+                        format!("{runner}: {warns} warning(s) (Ctrl+Shift+M)"),
+                        ToastKind::Warning,
+                    )
+                } else {
+                    (format!("{runner}: 0 issues ✓"), ToastKind::Success)
+                };
+                self.status.notify(msg, kind);
+            }
+        }
+
+        if self.extensions.take_dirty() {
+            dirty = true;
+            if let Some((msg, ok, maybe_linter, maybe_theme)) = self.extensions.poll() {
+                self.palette
+                    .sync_custom_themes(&self.extensions.installed_themes);
+                if let Some(linter) = maybe_linter
+                    && !self.config.installed_linters.contains(&linter)
+                {
+                    self.config.installed_linters.push(linter);
+                    self.config.save();
+                    self.trigger_linter_for_active();
+                }
+                if let Some(theme_entry) = maybe_theme {
+                    self.apply_custom_theme(&theme_entry.path, &theme_entry.label);
+                }
+                self.status.notify(
+                    msg,
+                    if ok {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Error
+                    },
+                );
+            }
+        }
+
+        dirty
+    }
+
+    pub fn render(&mut self, frame: &mut Frame) {
+        let theme = self.active_theme.clone();
+        let root_area = frame.area();
+
+        // Vertical split: main workbench area + 1-row status bar.
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(1)])
+            .split(root_area);
+
+        let body_area = vertical[0];
+        let status_area = vertical[1];
+
+        // Horizontal split: Activity Bar | optional Sidebar | Editor (+ optional Bottom Dock).
+        let horizontal = if self.explorer.visible && body_area.width > 42 {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Length(ACTIVITY_BAR_WIDTH),
+                    Constraint::Length(self.explorer.width),
+                    Constraint::Min(10),
+                ])
+                .split(body_area)
+        } else {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(ACTIVITY_BAR_WIDTH), Constraint::Min(10)])
+                .split(body_area)
+        };
+
+        render_activity_bar(
+            frame,
+            horizontal[0],
+            &mut self.explorer,
+            self.bottom_panel == BottomPanelMode::Terminal,
+            self.bottom_panel == BottomPanelMode::Problems,
+            self.extensions.open,
+            self.blockchain.is_web3() || self.blockchain.modal_open,
+            &theme,
+            self.icon_mode,
+        );
+
+        let mut cursor_target: Option<(u16, u16)> = None;
+        let modal_open = self.quick_open.open
+            || self.extensions.open
+            || self.blockchain.modal_open
+            || self.palette.open.is_some();
+
+        let main_col = if horizontal.len() == 3 {
+            let explorer_cursor = render_explorer(
+                frame,
+                horizontal[1],
+                &mut self.explorer,
+                &self.git,
+                &theme,
+                self.focus == Focus::Explorer && !modal_open,
+                self.icon_mode,
+            );
+            if explorer_cursor.is_some() {
+                cursor_target = explorer_cursor;
+            }
+            horizontal[2]
+        } else {
+            self.explorer.geometry.sidebar_area = Rect::default();
+            self.explorer.geometry.list_area = Rect::default();
+            horizontal[1]
+        };
+
+        // Gather diagnostics & Web3 inline lenses for currently open document.
+        let active_path = self.editor.active_doc().and_then(|d| d.path.clone());
+        let file_diags = active_path
+            .as_deref()
+            .map(|p| self.diagnostics.for_file(p))
+            .unwrap_or_default();
+        let web3_lenses = active_path
+            .as_deref()
+            .map(|p| self.blockchain.lenses_for_file(p))
+            .unwrap_or_default();
+
+        // Main column split: Editor pane + optional Bottom Dock (Terminal or Problems).
+        if self.bottom_panel != BottomPanelMode::Hidden && main_col.height > 8 {
+            let dock_h = self.terminal.height.min(main_col.height.saturating_sub(5));
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(4), Constraint::Length(dock_h)])
+                .split(main_col);
+
+            self.bottom_area = split[1];
+
+            let editor_cursor = render_editor(
+                frame,
+                split[0],
+                &mut self.editor,
+                &self.workspace_root,
+                &file_diags,
+                &web3_lenses,
+                self.config.error_lens,
+                &theme,
+                self.focus == Focus::Editor && !modal_open,
+                self.icon_mode,
+            );
+
+            let dock_cursor = match self.bottom_panel {
+                BottomPanelMode::Terminal => render_terminal(
+                    frame,
+                    split[1],
+                    &mut self.terminal,
+                    &theme,
+                    self.focus == Focus::Terminal && !modal_open,
+                ),
+                BottomPanelMode::Problems => {
+                    render_problems_panel(
+                        frame,
+                        split[1],
+                        &mut self.diagnostics,
+                        &self.workspace_root,
+                        &theme,
+                        self.focus == Focus::Problems && !modal_open,
+                        self.icon_mode,
+                    );
+                    None
+                }
+                BottomPanelMode::Hidden => None,
+            };
+
+            if cursor_target.is_none() {
+                cursor_target = match self.focus {
+                    Focus::Terminal => dock_cursor,
+                    Focus::Problems => None,
+                    _ => editor_cursor,
+                };
+            }
+        } else {
+            self.bottom_area = Rect::default();
+            self.terminal.area = Rect::default();
+            let editor_cursor = render_editor(
+                frame,
+                main_col,
+                &mut self.editor,
+                &self.workspace_root,
+                &file_diags,
+                &web3_lenses,
+                self.config.error_lens,
+                &theme,
+                self.focus == Focus::Editor && !modal_open,
+                self.icon_mode,
+            );
+            if cursor_target.is_none() {
+                cursor_target = editor_cursor;
+            }
+        }
+
+        // Status bar (with clickable mode & diagnostics pills).
+        self.status_geom = render_status_bar(
+            frame,
+            status_area,
+            &mut self.status,
+            self.editor.active_doc(),
+            &self.git,
+            self.diagnostics.counts(),
+            self.diagnostics.running,
+            self.blockchain.mode,
+            self.focus.label(),
+            &theme,
+            self.icon_mode,
+        );
+
+        // Floating modals render on top and capture cursor.
+        if self.blockchain.modal_open {
+            render_blockchain_modal(
+                frame,
+                root_area,
+                &mut self.blockchain,
+                &self.workspace_root,
+                &theme,
+            );
+            cursor_target = None;
+        } else if self.extensions.open {
+            cursor_target = render_extensions_modal(
+                frame,
+                root_area,
+                &mut self.extensions,
+                &theme,
+                self.icon_mode,
+            );
+        } else if self.quick_open.open {
+            cursor_target = render_quick_open(
+                frame,
+                root_area,
+                &mut self.quick_open,
+                &self.editor.highlighter,
+                &theme,
+                self.icon_mode,
+            );
+        } else if self.palette.open.is_some() {
+            cursor_target = render_overlay(frame, root_area, &mut self.palette, &theme);
+        }
+
+        if let Some((cx, cy)) = cursor_target {
+            frame.set_cursor_position((cx, cy));
+        }
+    }
+
+    pub fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Key(key) => self.handle_key(key),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Paste(text) => self.handle_paste(&text),
+            Event::Resize(_, _) => {}
+            _ => {}
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        let single = text.trim_end_matches(['\r', '\n']);
+        if self.extensions.open {
+            self.extensions.query.push_str(single);
+            return;
+        }
+        if self.quick_open.open {
+            self.quick_open.query.push_str(single);
+            self.quick_open.refresh_results();
+            return;
+        }
+        if self.palette.open == Some(OverlayKind::CommandPalette) {
+            self.palette.query.push_str(single);
+            self.palette.refresh();
+            return;
+        }
+        if self.palette.open == Some(OverlayKind::GoToLine) {
+            for ch in text.chars().filter(char::is_ascii_digit) {
+                self.palette.query.push(ch);
+            }
+            return;
+        }
+        if let Some(prompt) = &mut self.explorer.prompt {
+            prompt.input.push_str(single);
+            return;
+        }
+        if self.editor.find.open {
+            if self.editor.find.focus_replace {
+                self.editor.find.replacement.push_str(single);
+            } else {
+                self.editor.find.query.push_str(single);
+                self.editor.refresh_find();
+            }
+            return;
+        }
+        if self.focus == Focus::Terminal {
+            self.terminal.write_str(text);
+            return;
+        }
+        if let Some(doc) = self.editor.active_doc_mut() {
+            doc.insert_str(text);
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+
+        // Global emergency exits: Ctrl+Q and Alt+F4 ALWAYS work from anywhere!
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if (ctrl && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')))
+            || (alt && key.code == KeyCode::F(4))
+        {
+            if self.palette.open == Some(OverlayKind::QuitConfirm) {
+                self.should_quit = true;
+            } else {
+                self.dispatch(Action::Quit);
+            }
+            return;
+        }
+
+        // 1. Floating modals capture keys first.
+        if self.blockchain.modal_open {
+            self.handle_blockchain_modal_key(key);
+            return;
+        }
+        if self.extensions.open {
+            self.handle_extensions_key(key);
+            return;
+        }
+        if self.quick_open.open {
+            self.handle_quick_open_key(key);
+            return;
+        }
+        if self.palette.open.is_some() {
+            self.handle_palette_key(key);
+            return;
+        }
+
+        // 2. Inline Explorer prompt.
+        if self.explorer.prompt.is_some() {
+            self.handle_explorer_prompt_key(key);
+            return;
+        }
+
+        // 3. Inline Find / Replace bar.
+        if self.editor.find.open && self.focus == Focus::Editor && self.handle_find_bar_key(key) {
+            return;
+        }
+
+        // 4. Integrated Terminal focus.
+        if self.focus == Focus::Terminal {
+            if key.code == KeyCode::Esc {
+                self.focus = Focus::Editor;
+                return;
+            }
+            if key.code == KeyCode::F(1) {
+                self.dispatch(Action::OpenCommandPalette);
+                return;
+            }
+            if ctrl && matches!(key.code, KeyCode::Char('`') | KeyCode::Char('j')) {
+                self.dispatch(Action::ToggleTerminal);
+                return;
+            }
+            self.terminal.send_key(key);
+            return;
+        }
+
+        // 5. Problems panel focus.
+        if self.focus == Focus::Problems {
+            if let Some(action) = map_global_shortcut(key) {
+                self.dispatch(action);
+                return;
+            }
+            match key.code {
+                KeyCode::Up => self.diagnostics.move_up(),
+                KeyCode::Down => self.diagnostics.move_down(),
+                KeyCode::Enter => {
+                    if let Some(diag) = self.diagnostics.selected_item().cloned() {
+                        self.open_file(&diag.path, Some(diag.line + 1));
+                        if let Some(doc) = self.editor.active_doc_mut() {
+                            doc.cursor.col = diag.col.min(doc.line_len(doc.cursor.line));
+                        }
+                    }
+                }
+                KeyCode::Esc => self.focus = Focus::Editor,
+                _ => {}
+            }
+            return;
+        }
+
+        // 6. Explorer focus.
+        if self.focus == Focus::Explorer {
+            if let Some(action) = map_global_shortcut(key) {
+                self.dispatch(action);
+                return;
+            }
+            self.handle_explorer_key(key);
+            return;
+        }
+
+        // 7. Editor focus (100% modeless VS Code shortcuts).
+        if let Some(action) = map_editor_key(key) {
+            self.dispatch(action);
+        }
+    }
+
+    fn handle_blockchain_modal_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.blockchain.close_modal(),
+            KeyCode::Up => self.blockchain.move_up(),
+            KeyCode::Down => self.blockchain.move_down(),
+            KeyCode::Char('m') | KeyCode::Char('M') => {
+                self.dispatch(Action::ToggleBlockchainMode);
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.blockchain.analyze_workspace(&self.workspace_root);
+                self.status
+                    .notify("Blockchain security scan refreshed", ToastKind::Info);
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                self.dispatch(Action::ExportAuditReport);
+            }
+            KeyCode::Enter => {
+                if let Some(f) = self.blockchain.selected_finding().cloned() {
+                    self.blockchain.close_modal();
+                    self.open_file(&f.path, Some(f.line + 1));
+                    if let Some(doc) = self.editor.active_doc_mut() {
+                        doc.cursor.col = f.col.min(doc.line_len(doc.cursor.line));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_extensions_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => self.extensions.close(),
+            KeyCode::Up => self.extensions.move_up(),
+            KeyCode::Down => self.extensions.move_down(),
+            KeyCode::Tab => self.extensions.install_selected(),
+            KeyCode::Char('i') if ctrl => self.extensions.install_selected(),
+            KeyCode::Delete => {
+                if let Some(ext_id) = self.extensions.uninstall_selected() {
+                    self.palette
+                        .sync_custom_themes(&self.extensions.installed_themes);
+                    self.status
+                        .notify(format!("Uninstalled {ext_id}"), ToastKind::Info);
+                }
+            }
+            KeyCode::Enter => {
+                let q = self.extensions.query.trim().to_string();
+                if !q.is_empty() && q != self.last_ext_searched_query {
+                    self.last_ext_searched_query = q;
+                    self.extensions.trigger_search();
+                } else {
+                    self.extensions.install_selected();
+                }
+            }
+            KeyCode::Backspace => {
+                self.extensions.query.pop();
+                if self.extensions.query.trim().is_empty() {
+                    self.last_ext_searched_query.clear();
+                    self.extensions.trigger_search();
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                self.extensions.query.push(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_quick_open_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.quick_open.close(),
+            KeyCode::Up => self.quick_open.move_up(),
+            KeyCode::Down => self.quick_open.move_down(),
+            KeyCode::Char('p') if ctrl => self.quick_open.move_up(),
+            KeyCode::Char('n') if ctrl => self.quick_open.move_down(),
+            KeyCode::Enter => {
+                if let Some((path, line)) = self.quick_open.selected_target() {
+                    self.quick_open.close();
+                    self.open_file(&path, line);
+                }
+            }
+            KeyCode::Backspace => {
+                self.quick_open.query.pop();
+                self.quick_open.refresh_results();
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.quick_open.query.push(c);
+                self.quick_open.refresh_results();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_palette_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match self.palette.open {
+            Some(OverlayKind::QuitConfirm) => match key.code {
+                KeyCode::Esc => self.palette.close(),
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.editor.save_all();
+                    self.should_quit = true;
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Enter => {
+                    self.should_quit = true;
+                }
+                _ => {}
+            },
+            Some(OverlayKind::ShortcutsHelp) => match key.code {
+                KeyCode::Esc | KeyCode::F(2) | KeyCode::Enter | KeyCode::Char('q') => {
+                    self.palette.close();
+                }
+                KeyCode::Up => self.palette.move_up(),
+                KeyCode::Down => self.palette.move_down(),
+                _ => {}
+            },
+            Some(OverlayKind::GoToLine) => match key.code {
+                KeyCode::Esc => self.palette.close(),
+                KeyCode::Enter => {
+                    if let Ok(line_num) = self.palette.query.trim().parse::<usize>()
+                        && let Some(doc) = self.editor.active_doc_mut()
+                    {
+                        doc.goto_line(line_num);
+                        self.status
+                            .notify(format!("Jumped to line {line_num}"), ToastKind::Info);
+                    }
+                    self.palette.close();
+                }
+                KeyCode::Backspace => {
+                    self.palette.query.pop();
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() => {
+                    self.palette.query.push(c);
+                }
+                _ => {}
+            },
+            Some(OverlayKind::CommandPalette) => match key.code {
+                KeyCode::Esc => self.palette.close(),
+                KeyCode::Up => self.palette.move_up(),
+                KeyCode::Down => self.palette.move_down(),
+                KeyCode::Enter => {
+                    if let Some(action) = self.palette.take_selected_action() {
+                        self.dispatch(action);
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.palette.query.pop();
+                    self.palette.refresh();
+                }
+                KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                    self.palette.query.push(c);
+                    self.palette.refresh();
+                }
+                _ => {}
+            },
+            None => {}
+        }
+    }
+
+    fn handle_explorer_prompt_key(&mut self, key: KeyEvent) {
+        let is_delete_confirm = self
+            .explorer
+            .prompt
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, ExplorerPromptKind::ConfirmDelete(_)));
+
+        match key.code {
+            KeyCode::Esc => {
+                self.explorer.prompt = None;
+            }
+            KeyCode::Enter => match self.explorer.confirm_prompt() {
+                Ok((msg, maybe_file)) => {
+                    if !msg.is_empty() {
+                        self.status.notify(msg, ToastKind::Success);
+                    }
+                    self.git = GitState::refresh(&self.workspace_root);
+                    if let Some(path) = maybe_file {
+                        self.open_file(&path, None);
+                    }
+                }
+                Err(e) => {
+                    self.status.notify(e.to_string(), ToastKind::Error);
+                }
+            },
+            KeyCode::Backspace if !is_delete_confirm => {
+                if let Some(prompt) = &mut self.explorer.prompt {
+                    prompt.input.pop();
+                }
+            }
+            KeyCode::Char(c)
+                if !is_delete_confirm
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if let Some(prompt) = &mut self.explorer.prompt {
+                    prompt.input.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_explorer_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => self.explorer.move_up(),
+            KeyCode::Down => self.explorer.move_down(),
+            KeyCode::Right => self.explorer.expand_selected(),
+            KeyCode::Left | KeyCode::Backspace => self.explorer.collapse_or_parent(),
+            KeyCode::Enter => {
+                if let Some(path) = self.explorer.activate_selected() {
+                    self.open_file(&path, None);
+                }
+            }
+            KeyCode::Char('n') => self.explorer.start_new_file(),
+            KeyCode::Char('N') => self.explorer.start_new_folder(),
+            KeyCode::Char('r') | KeyCode::F(2) => self.explorer.start_rename(),
+            KeyCode::Delete => self.explorer.start_delete(),
+            KeyCode::Esc => self.focus = Focus::Editor,
+            _ => {}
+        }
+    }
+
+    fn handle_find_bar_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        match key.code {
+            KeyCode::Esc => {
+                self.editor.find.close();
+                return true;
+            }
+            KeyCode::Tab if self.editor.find.replace_mode => {
+                self.editor.find.focus_replace = !self.editor.find.focus_replace;
+                return true;
+            }
+            KeyCode::Enter => {
+                self.editor.find_jump(!shift);
+                return true;
+            }
+            KeyCode::Char('c') if alt => {
+                self.editor.find.case_sensitive = !self.editor.find.case_sensitive;
+                self.editor.refresh_find();
+                return true;
+            }
+            KeyCode::Char('r') if ctrl && self.editor.find.replace_mode => {
+                if self.editor.find_replace_current() {
+                    self.status
+                        .notify("Replaced occurrence", ToastKind::Success);
+                }
+                return true;
+            }
+            KeyCode::Char('a') if ctrl && self.editor.find.replace_mode => {
+                let count = self.editor.find_replace_all();
+                self.status
+                    .notify(format!("Replaced {count} occurrences"), ToastKind::Success);
+                return true;
+            }
+            KeyCode::Backspace => {
+                if self.editor.find.focus_replace {
+                    self.editor.find.replacement.pop();
+                } else {
+                    self.editor.find.query.pop();
+                    self.editor.refresh_find();
+                }
+                return true;
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                if self.editor.find.focus_replace {
+                    self.editor.find.replacement.push(c);
+                } else {
+                    self.editor.find.query.push(c);
+                    self.editor.refresh_find_and_jump();
+                }
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let col = mouse.column;
+        let row = mouse.row;
+
+        if self.blockchain.modal_open {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.blockchain.move_up(),
+                MouseEventKind::ScrollDown => self.blockchain.move_down(),
+                _ => {}
+            }
+            return;
+        }
+        if self.extensions.open {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.extensions.move_up(),
+                MouseEventKind::ScrollDown => self.extensions.move_down(),
+                _ => {}
+            }
+            return;
+        }
+        if self.quick_open.open {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.quick_open.move_up(),
+                MouseEventKind::ScrollDown => self.quick_open.move_down(),
+                _ => {}
+            }
+            return;
+        }
+        if self.palette.open.is_some() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.palette.move_up(),
+                MouseEventKind::ScrollDown => self.palette.move_down(),
+                _ => {}
+            }
+            return;
+        }
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.dragging_editor = false;
+
+                // 0. Always-clickable `[× Quit]` button on Tab Bar / Welcome Screen.
+                if contains_point(self.editor.geometry.quit_button_rect, col, row) {
+                    self.dispatch(Action::Quit);
+                    return;
+                }
+
+                // 0b. Clickable Mode pill on Status Bar -> toggles Standard / Blockchain Mode.
+                if contains_point(self.status_geom.mode_rect, col, row) {
+                    self.dispatch(Action::ToggleBlockchainMode);
+                    return;
+                }
+
+                // 0c. Clickable Diagnostics badge on Status Bar -> opens Problems panel.
+                if contains_point(self.status_geom.problems_rect, col, row) {
+                    self.dispatch(Action::ToggleProblems);
+                    return;
+                }
+
+                // 1. Activity Bar icons.
+                for &(rect, icon) in &self.explorer.geometry.activity_hits.clone() {
+                    if contains_point(rect, col, row) {
+                        match icon {
+                            ActivityIcon::Explorer => self.dispatch(Action::ToggleSidebar),
+                            ActivityIcon::Search => self.dispatch(Action::OpenGlobalSearch),
+                            ActivityIcon::Extensions => self.dispatch(Action::OpenExtensions),
+                            ActivityIcon::Problems => self.dispatch(Action::ToggleProblems),
+                            ActivityIcon::Blockchain => self.dispatch(Action::OpenBlockchainPanel),
+                            ActivityIcon::CommandPalette => {
+                                self.dispatch(Action::OpenCommandPalette)
+                            }
+                            ActivityIcon::Terminal => self.dispatch(Action::ToggleTerminal),
+                            ActivityIcon::Theme => self.dispatch(Action::NextTheme),
+                            ActivityIcon::Help => self.dispatch(Action::OpenShortcutsHelp),
+                            ActivityIcon::Quit => self.dispatch(Action::Quit),
+                        }
+                        return;
+                    }
+                }
+
+                // 2. Sidebar Explorer list.
+                if self.explorer.visible
+                    && contains_point(self.explorer.geometry.list_area, col, row)
+                {
+                    self.focus = Focus::Explorer;
+                    let rel_row = (row - self.explorer.geometry.list_area.y) as usize;
+                    let idx = self.explorer.scroll + rel_row;
+                    if idx < self.explorer.entries.len() {
+                        self.explorer.selected = idx;
+                        if let Some(path) = self.explorer.activate_selected() {
+                            self.open_file(&path, None);
+                        }
+                    }
+                    return;
+                }
+
+                // 3. Bottom Dock (Terminal or Problems).
+                if self.bottom_panel != BottomPanelMode::Hidden
+                    && contains_point(self.bottom_area, col, row)
+                {
+                    match self.bottom_panel {
+                        BottomPanelMode::Terminal => self.focus = Focus::Terminal,
+                        BottomPanelMode::Problems => {
+                            self.focus = Focus::Problems;
+                            if contains_point(self.diagnostics.list_area, col, row) {
+                                let rel = (row - self.diagnostics.list_area.y) as usize;
+                                let idx = self.diagnostics.scroll + rel;
+                                if let Some(diag) = self.diagnostics.items.get(idx).cloned() {
+                                    self.diagnostics.selected = idx;
+                                    self.open_file(&diag.path, Some(diag.line + 1));
+                                    if let Some(doc) = self.editor.active_doc_mut() {
+                                        doc.cursor.col =
+                                            diag.col.min(doc.line_len(doc.cursor.line));
+                                    }
+                                }
+                            }
+                        }
+                        BottomPanelMode::Hidden => {}
+                    }
+                    return;
+                }
+
+                // 4. Editor Tab Bar.
+                if contains_point(self.editor.geometry.tab_bar_area, col, row) {
+                    self.focus = Focus::Editor;
+                    for hit in self.editor.geometry.tab_hits.clone() {
+                        if contains_point(hit.close_rect, col, row) {
+                            self.close_tab_at(hit.tab_index);
+                            return;
+                        }
+                        if contains_point(hit.full_rect, col, row) {
+                            self.editor.active = hit.tab_index;
+                            return;
+                        }
+                    }
+                    return;
+                }
+
+                // 5. Welcome Screen clickable actions.
+                if self.editor.docs.is_empty() {
+                    for &(rect, action) in &self.editor.geometry.welcome_actions.clone() {
+                        if contains_point(rect, col, row) {
+                            match action {
+                                WelcomeAction::QuickOpen => self.dispatch(Action::OpenQuickOpen),
+                                WelcomeAction::CommandPalette => {
+                                    self.dispatch(Action::OpenCommandPalette)
+                                }
+                                WelcomeAction::GlobalSearch => {
+                                    self.dispatch(Action::OpenGlobalSearch)
+                                }
+                                WelcomeAction::NewFile => self.dispatch(Action::NewFile),
+                                WelcomeAction::ToggleTerminal => {
+                                    self.dispatch(Action::ToggleTerminal)
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                // 6. Editor code canvas click.
+                if contains_point(self.editor.geometry.text_area, col, row) {
+                    self.focus = Focus::Editor;
+                    let click_count = self.record_click(col, row);
+                    let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                    let (target_line, target_col) = self.screen_to_doc_pos(col, row);
+
+                    if let Some(doc) = self.editor.active_doc_mut() {
+                        match click_count {
+                            2 => {
+                                doc.set_cursor_from_click(target_line, target_col, false);
+                                doc.select_word_at_cursor();
+                            }
+                            3 => {
+                                doc.select_line(target_line);
+                            }
+                            _ => {
+                                doc.set_cursor_from_click(target_line, target_col, shift);
+                                self.dragging_editor = true;
+                            }
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                if contains_point(self.editor.geometry.tab_bar_area, col, row) {
+                    for hit in self.editor.geometry.tab_hits.clone() {
+                        if contains_point(hit.full_rect, col, row) {
+                            self.close_tab_at(hit.tab_index);
+                            return;
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.dragging_editor && contains_point(self.editor.geometry.text_area, col, row)
+                {
+                    let (target_line, target_col) = self.screen_to_doc_pos(col, row);
+                    if let Some(doc) = self.editor.active_doc_mut() {
+                        doc.set_cursor_from_click(target_line, target_col, true);
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.dragging_editor = false;
+            }
+            MouseEventKind::ScrollUp => {
+                if self.explorer.visible
+                    && contains_point(self.explorer.geometry.sidebar_area, col, row)
+                {
+                    for _ in 0..3 {
+                        self.explorer.move_up();
+                    }
+                } else if self.bottom_panel == BottomPanelMode::Problems
+                    && contains_point(self.bottom_area, col, row)
+                {
+                    self.diagnostics.move_up();
+                } else if let Some(doc) = self.editor.active_doc_mut() {
+                    doc.scroll_y = doc.scroll_y.saturating_sub(3);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.explorer.visible
+                    && contains_point(self.explorer.geometry.sidebar_area, col, row)
+                {
+                    for _ in 0..3 {
+                        self.explorer.move_down();
+                    }
+                } else if self.bottom_panel == BottomPanelMode::Problems
+                    && contains_point(self.bottom_area, col, row)
+                {
+                    self.diagnostics.move_down();
+                } else if let Some(doc) = self.editor.active_doc_mut() {
+                    let max_scroll = doc.line_count().saturating_sub(1);
+                    doc.scroll_y = (doc.scroll_y + 3).min(max_scroll);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_click(&mut self, col: u16, row: u16) -> u8 {
+        let now = Instant::now();
+        let count = if let Some((prev_t, pc, pr, prev_n)) = self.last_click
+            && now.duration_since(prev_t) <= Duration::from_millis(400)
+            && pc == col
+            && pr == row
+        {
+            if prev_n >= 3 { 1 } else { prev_n + 1 }
+        } else {
+            1
+        };
+        self.last_click = Some((now, col, row, count));
+        count
+    }
+
+    fn screen_to_doc_pos(&self, col: u16, row: u16) -> (usize, usize) {
+        let area = self.editor.geometry.text_area;
+        let gutter = self.editor.geometry.gutter_width;
+        let Some(doc) = self.editor.active_doc() else {
+            return (0, 0);
+        };
+        let rel_row = row.saturating_sub(area.y) as usize;
+        let rel_col = col.saturating_sub(area.x + gutter) as usize;
+        (doc.scroll_y + rel_row, doc.scroll_x + rel_col)
+    }
+
+    pub fn dispatch(&mut self, action: Action) {
+        match action {
+            // Workbench & overlays
+            Action::OpenExtensions => {
+                self.palette.close();
+                self.quick_open.close();
+                self.blockchain.close_modal();
+                self.extensions.open_modal();
+            }
+            Action::ToggleBlockchainMode => {
+                self.blockchain.mode = self.blockchain.mode.toggle();
+                self.config.blockchain_mode = self.blockchain.is_web3();
+                self.config.save();
+                if self.blockchain.is_web3() {
+                    self.blockchain.analyze_workspace(&self.workspace_root);
+                }
+                self.trigger_linter_for_active();
+                self.status.notify(
+                    format!("Switched to {}", self.blockchain.mode.name()),
+                    ToastKind::Success,
+                );
+            }
+            Action::OpenBlockchainPanel => {
+                self.palette.close();
+                self.quick_open.close();
+                self.extensions.close();
+                self.blockchain.open_modal(&self.workspace_root);
+            }
+            Action::ExportAuditReport => {
+                self.blockchain.analyze_workspace(&self.workspace_root);
+                let md = self.blockchain.export_markdown(&self.workspace_root);
+                let target = self.workspace_root.join("audit-report.md");
+                match std::fs::write(&target, md) {
+                    Ok(()) => {
+                        self.explorer.refresh();
+                        self.status.notify(
+                            "Exported audit-report.md in workspace root ✓",
+                            ToastKind::Success,
+                        );
+                    }
+                    Err(e) => {
+                        self.status
+                            .notify(format!("Export failed: {e}"), ToastKind::Error);
+                    }
+                }
+            }
+            Action::OpenQuickOpen => {
+                self.palette.close();
+                self.extensions.close();
+                self.quick_open.open_quick_open(&self.workspace_root);
+            }
+            Action::OpenGlobalSearch => {
+                self.palette.close();
+                self.extensions.close();
+                let seed = self
+                    .editor
+                    .active_doc()
+                    .and_then(|d| d.selected_text())
+                    .filter(|s| !s.contains('\n') && !s.is_empty());
+                self.quick_open
+                    .open_global_search(&self.workspace_root, seed);
+            }
+            Action::OpenCommandPalette => {
+                self.quick_open.close();
+                self.extensions.close();
+                self.palette.open_palette();
+            }
+            Action::OpenGoToLine => {
+                if self.editor.active_doc().is_some() {
+                    self.quick_open.close();
+                    self.extensions.close();
+                    self.palette.open_goto_line();
+                }
+            }
+            Action::OpenShortcutsHelp => {
+                self.quick_open.close();
+                self.extensions.close();
+                self.palette.open_shortcuts_help();
+            }
+            Action::OpenFind => {
+                if self.editor.open_find() {
+                    self.focus = Focus::Editor;
+                }
+            }
+            Action::OpenReplace => {
+                if self.editor.open_replace() {
+                    self.focus = Focus::Editor;
+                }
+            }
+            Action::ToggleSidebar => {
+                self.explorer.visible = !self.explorer.visible;
+                if !self.explorer.visible && self.focus == Focus::Explorer {
+                    self.focus = Focus::Editor;
+                }
+            }
+            Action::FocusExplorer => {
+                self.explorer.visible = true;
+                self.focus = Focus::Explorer;
+            }
+            Action::FocusEditor => {
+                self.focus = Focus::Editor;
+            }
+            Action::ToggleTerminal => {
+                if self.bottom_panel == BottomPanelMode::Terminal {
+                    self.bottom_panel = BottomPanelMode::Hidden;
+                    self.terminal.visible = false;
+                    if self.focus == Focus::Terminal {
+                        self.focus = Focus::Editor;
+                    }
+                } else {
+                    self.bottom_panel = BottomPanelMode::Terminal;
+                    self.terminal.visible = true;
+                    if !self.terminal.is_running()
+                        && let Err(e) = self.terminal.ensure_started(
+                            &self.workspace_root,
+                            self.terminal.height,
+                            80,
+                        )
+                    {
+                        self.terminal.spawn_error = Some(e.to_string());
+                        self.status.notify(e.to_string(), ToastKind::Error);
+                    }
+                    self.focus = Focus::Terminal;
+                }
+            }
+            Action::ToggleProblems => {
+                if self.bottom_panel == BottomPanelMode::Problems {
+                    self.bottom_panel = BottomPanelMode::Hidden;
+                    if self.focus == Focus::Problems {
+                        self.focus = Focus::Editor;
+                    }
+                } else {
+                    self.bottom_panel = BottomPanelMode::Problems;
+                    self.terminal.visible = false;
+                    self.focus = Focus::Problems;
+                    if self.diagnostics.items.is_empty() && !self.diagnostics.running {
+                        self.trigger_linter_for_active();
+                    }
+                }
+            }
+            Action::RunLinter => {
+                self.trigger_linter_for_active();
+                self.status
+                    .notify("Running linters in background...", ToastKind::Info);
+            }
+            Action::NewExplorerFile => {
+                self.explorer.visible = true;
+                self.focus = Focus::Explorer;
+                self.explorer.start_new_file();
+            }
+            Action::NewExplorerFolder => {
+                self.explorer.visible = true;
+                self.focus = Focus::Explorer;
+                self.explorer.start_new_folder();
+            }
+            Action::RefreshExplorer => {
+                self.explorer.refresh();
+                self.git = GitState::refresh(&self.workspace_root);
+                self.refresh_active_doc_git_diffs();
+                self.status
+                    .notify("Workspace & Git status refreshed", ToastKind::Info);
+            }
+
+            // Preferences (persisted in ~/.config/vcode/config.json)
+            Action::ToggleWordWrap => {
+                self.editor.word_wrap = !self.editor.word_wrap;
+                let state = if self.editor.word_wrap { "ON" } else { "OFF" };
+                self.status
+                    .notify(format!("Word Wrap: {state}"), ToastKind::Info);
+            }
+            Action::ToggleErrorLens => {
+                self.config.error_lens = !self.config.error_lens;
+                self.config.save();
+                let state = if self.config.error_lens { "ON" } else { "OFF" };
+                self.status
+                    .notify(format!("Inline Error Lens: {state}"), ToastKind::Info);
+            }
+            Action::CycleIconMode => {
+                self.icon_mode = self.icon_mode.next();
+                self.config.set_icon_mode(self.icon_mode);
+                self.status.notify(
+                    format!("Icon style: {}", self.icon_mode.label()),
+                    ToastKind::Info,
+                );
+            }
+            Action::NextTheme => {
+                self.theme_id = self.theme_id.next();
+                self.active_theme = self.theme_id.palette();
+                self.config.set_builtin_theme(self.theme_id);
+                self.status.notify(
+                    format!("Theme: {}", self.active_theme.display_name),
+                    ToastKind::Info,
+                );
+            }
+            Action::SetTheme(id) => {
+                self.theme_id = id;
+                self.active_theme = id.palette();
+                self.config.set_builtin_theme(id);
+                self.status.notify(
+                    format!("Theme: {}", self.active_theme.display_name),
+                    ToastKind::Success,
+                );
+            }
+            Action::ApplyCustomTheme(path, label) => {
+                self.apply_custom_theme(&path, &label);
+            }
+
+            // Files & Tabs
+            Action::NewFile => {
+                self.editor.new_untitled();
+                self.focus = Focus::Editor;
+                self.status.notify("New untitled file", ToastKind::Info);
+            }
+            Action::Save => match self.editor.save_active(&self.workspace_root) {
+                Ok(saved_path) => {
+                    let display = saved_path
+                        .strip_prefix(&self.workspace_root)
+                        .unwrap_or(&saved_path)
+                        .to_string_lossy()
+                        .into_owned();
+                    self.git = GitState::refresh(&self.workspace_root);
+                    self.refresh_active_doc_git_diffs();
+                    self.explorer.refresh();
+                    if self.config.lint_on_save {
+                        if self.blockchain.is_web3() {
+                            self.blockchain.analyze_workspace(&self.workspace_root);
+                        }
+                        self.diagnostics.trigger_lint(
+                            &self.workspace_root,
+                            &saved_path,
+                            &self.config.installed_linters,
+                            self.blockchain.is_web3(),
+                        );
+                    }
+                    self.status
+                        .notify(format!("Saved {display}"), ToastKind::Success);
+                }
+                Err(e) => {
+                    self.status.notify(e.to_string(), ToastKind::Error);
+                }
+            },
+            Action::SaveAll => {
+                let results = self.editor.save_all();
+                let saved = results.iter().filter(|r| r.is_ok()).count();
+                self.git = GitState::refresh(&self.workspace_root);
+                self.refresh_active_doc_git_diffs();
+                self.trigger_linter_for_active();
+                self.status
+                    .notify(format!("Saved {saved} file(s)"), ToastKind::Success);
+            }
+            Action::CloseTab => {
+                let idx = self.editor.active;
+                self.close_tab_at(idx);
+            }
+            Action::NextTab => self.editor.next_tab(),
+            Action::PrevTab => self.editor.prev_tab(),
+
+            // App lifecycle
+            Action::Quit => {
+                if self.editor.has_unsaved_changes() {
+                    let unsaved: Vec<String> = self
+                        .editor
+                        .docs
+                        .iter()
+                        .filter(|d| d.is_dirty())
+                        .map(|d| d.title.clone())
+                        .collect();
+                    self.quick_open.close();
+                    self.extensions.close();
+                    self.palette.open_quit_confirm(unsaved);
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            Action::ForceQuit => {
+                self.should_quit = true;
+            }
+
+            // Clipboard operations
+            Action::Copy => {
+                if let Some(doc) = self.editor.active_doc() {
+                    let text = doc.copy_text();
+                    self.clipboard.set_text(&text);
+                    self.status.notify("Copied to clipboard", ToastKind::Info);
+                }
+            }
+            Action::Cut => {
+                if let Some(doc) = self.editor.active_doc_mut() {
+                    let text = doc.cut_text();
+                    self.clipboard.set_text(&text);
+                    self.status.notify("Cut to clipboard", ToastKind::Info);
+                }
+            }
+            Action::Paste => {
+                let text = self.clipboard.get_text();
+                if !text.is_empty()
+                    && let Some(doc) = self.editor.active_doc_mut()
+                {
+                    doc.insert_str(&text);
+                }
+            }
+
+            other => self.apply_editor_action(other),
+        }
+    }
+
+    fn apply_custom_theme(&mut self, path: &Path, label: &str) {
+        if let Some((custom, syntect_opt)) = load_vscode_theme_file(path, label) {
+            if let Some(st) = syntect_opt {
+                self.editor
+                    .highlighter
+                    .register_theme(custom.syntect_theme.clone(), st);
+            }
+            self.active_theme = custom;
+            self.config.theme = label.to_string();
+            self.config.custom_theme_path = Some(path.to_path_buf());
+            self.config.save();
+            self.status.notify(
+                format!("Applied VS Code theme: {label} (UI + tokenColors)"),
+                ToastKind::Success,
+            );
+        } else {
+            self.status.notify(
+                format!("Could not parse color theme '{label}'"),
+                ToastKind::Error,
+            );
+        }
+    }
+
+    fn trigger_linter_for_active(&mut self) {
+        if let Some(path) = self.editor.active_doc().and_then(|d| d.path.clone()) {
+            self.diagnostics.trigger_lint(
+                &self.workspace_root,
+                &path,
+                &self.config.installed_linters,
+                self.blockchain.is_web3(),
+            );
+        }
+    }
+
+    fn apply_editor_action(&mut self, action: Action) {
+        let page_lines = self
+            .editor
+            .geometry
+            .text_area
+            .height
+            .saturating_sub(2)
+            .max(10) as usize;
+        let Some(doc) = self.editor.active_doc_mut() else {
+            return;
+        };
+
+        match action {
+            Action::InsertChar(ch) => doc.insert_char(ch),
+            Action::InsertNewline => doc.insert_newline(),
+            Action::Backspace => doc.backspace(),
+            Action::Delete => doc.delete(),
+            Action::DeleteWordBack => doc.delete_word_back(),
+            Action::DeleteWordForward => doc.delete_word_forward(),
+            Action::Indent => doc.indent(),
+            Action::Outdent => doc.outdent(),
+            Action::ToggleComment => doc.toggle_comment(),
+            Action::MoveLineUp => doc.move_line_up(),
+            Action::MoveLineDown => doc.move_line_down(),
+            Action::DuplicateLineDown => doc.duplicate_line_down(),
+            Action::DeleteLine => doc.delete_line(),
+            Action::MoveLeft { select } => doc.move_left(select),
+            Action::MoveRight { select } => doc.move_right(select),
+            Action::MoveUp { select } => doc.move_up(select),
+            Action::MoveDown { select } => doc.move_down(select),
+            Action::MoveWordLeft { select } => doc.move_word_left(select),
+            Action::MoveWordRight { select } => doc.move_word_right(select),
+            Action::MoveLineStart { select } => doc.move_line_start(select),
+            Action::MoveLineEnd { select } => doc.move_line_end(select),
+            Action::MoveDocStart { select } => doc.move_doc_start(select),
+            Action::MoveDocEnd { select } => doc.move_doc_end(select),
+            Action::PageUp { select } => doc.page_up(page_lines, select),
+            Action::PageDown { select } => doc.page_down(page_lines, select),
+            Action::SelectAll => doc.select_all(),
+            Action::SelectWord => doc.select_word_at_cursor(),
+            Action::Undo => {
+                if !doc.undo() {
+                    self.status.notify("Nothing to undo", ToastKind::Info);
+                }
+            }
+            Action::Redo => {
+                if !doc.redo() {
+                    self.status.notify("Nothing to redo", ToastKind::Info);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_file(&mut self, path: &Path, jump_line: Option<usize>) {
+        match self.editor.open_file(path) {
+            Ok(_) => {
+                self.focus = Focus::Editor;
+                if let Some(doc) = self.editor.active_doc_mut() {
+                    if let Some(ln) = jump_line {
+                        doc.goto_line(ln);
+                    }
+                    doc.git_diffs = compute_line_diffs(path);
+                }
+                if self.config.lint_on_save && path.exists() {
+                    if self.blockchain.is_web3() {
+                        self.blockchain.analyze_workspace(&self.workspace_root);
+                    }
+                    self.diagnostics.trigger_lint(
+                        &self.workspace_root,
+                        path,
+                        &self.config.installed_linters,
+                        self.blockchain.is_web3(),
+                    );
+                }
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                self.status
+                    .notify(format!("Opened {name}"), ToastKind::Info);
+            }
+            Err(e) => {
+                self.status.notify(e.to_string(), ToastKind::Error);
+            }
+        }
+    }
+
+    fn close_tab_at(&mut self, idx: usize) {
+        if let Some(title) = self.editor.close_tab(idx) {
+            self.status
+                .notify(format!("Closed {title}"), ToastKind::Info);
+        }
+    }
+
+    fn refresh_active_doc_git_diffs(&mut self) {
+        if let Some(doc) = self.editor.active_doc_mut()
+            && let Some(path) = doc.path.clone()
+        {
+            doc.git_diffs = compute_line_diffs(&path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn renders_workbench_editor_modals_and_themes_without_panic() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::TokyoNight),
+            Some(IconMode::Nerd),
+            Some(true),
+        );
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).expect("test backend init");
+
+        // 1. Render Welcome Screen with Quit button.
+        terminal.draw(|f| app.render(f)).expect("welcome render");
+
+        // 2. Create new file, type text, toggle comment.
+        app.dispatch(Action::NewFile);
+        app.handle_event(Event::Paste(
+            "fn main() {\n    println!(\"hi\");\n}".to_string(),
+        ));
+        app.dispatch(Action::ToggleComment);
+        terminal.draw(|f| app.render(f)).expect("editor render");
+
+        // 3. Open Find bar, Problems panel, Extensions modal, Command Palette, Quit Confirm, Quick Open.
+        app.dispatch(Action::OpenFind);
+        terminal.draw(|f| app.render(f)).expect("find render");
+
+        app.dispatch(Action::ToggleProblems);
+        terminal.draw(|f| app.render(f)).expect("problems render");
+
+        app.dispatch(Action::OpenExtensions);
+        terminal.draw(|f| app.render(f)).expect("extensions render");
+        app.extensions.close();
+
+        app.dispatch(Action::OpenCommandPalette);
+        terminal.draw(|f| app.render(f)).expect("palette render");
+
+        app.dispatch(Action::Quit); // Opens QuitConfirm since untitled file is dirty!
+        assert_eq!(app.palette.open, Some(OverlayKind::QuitConfirm));
+        terminal
+            .draw(|f| app.render(f))
+            .expect("quit confirm render");
+        app.palette.close();
+
+        app.dispatch(Action::OpenBlockchainPanel);
+        terminal.draw(|f| app.render(f)).expect("blockchain render");
+        app.blockchain.close_modal();
+
+        app.dispatch(Action::OpenQuickOpen);
+        terminal.draw(|f| app.render(f)).expect("quick open render");
+        app.quick_open.close();
+
+        for theme in ThemeId::ALL {
+            app.dispatch(Action::SetTheme(theme));
+            terminal.draw(|f| app.render(f)).expect("theme render");
+        }
+    }
+
+    #[test]
+    fn renders_cleanly_on_tiny_terminal_size() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::VsCodeDarkPlus),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.dispatch(Action::NewFile);
+        let backend = TestBackend::new(30, 10);
+        let mut terminal = Terminal::new(backend).expect("tiny backend init");
+        terminal.draw(|f| app.render(f)).expect("tiny render");
+    }
+}

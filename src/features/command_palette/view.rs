@@ -1,0 +1,300 @@
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+
+use crate::core::keymap::SHORTCUT_REFERENCE;
+use crate::core::theme::Theme;
+use crate::features::command_palette::{CommandPaletteState, OverlayKind};
+use crate::shared::rect_ext::{centered_rect, top_centered_rect};
+
+pub fn render_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut CommandPaletteState,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    match state.open? {
+        OverlayKind::CommandPalette => render_palette(frame, area, state, theme),
+        OverlayKind::GoToLine => render_goto_line(frame, area, state, theme),
+        OverlayKind::ShortcutsHelp => {
+            render_shortcuts_help(frame, area, state, theme);
+            None
+        }
+        OverlayKind::QuitConfirm => {
+            render_quit_confirm(frame, area, state, theme);
+            None
+        }
+    }
+}
+
+fn render_palette(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut CommandPaletteState,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    let modal = top_centered_rect(76, 18, area);
+    frame.render_widget(Clear, modal);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Command Palette — Type a command or theme ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border_focused))
+        .style(Style::default().bg(theme.bg_modal));
+
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(1)])
+        .split(inner);
+
+    let input_block = Block::default()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg_modal));
+    let input_inner = input_block.inner(chunks[0]);
+    frame.render_widget(input_block, chunks[0]);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " > ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(state.query.clone(), Style::default().fg(theme.fg)),
+        ])),
+        input_inner,
+    );
+
+    let list_area = chunks[1];
+    let visible = list_area.height as usize;
+    if visible > 0 {
+        if state.selected < state.scroll {
+            state.scroll = state.selected;
+        } else if state.selected >= state.scroll + visible {
+            state.scroll = state.selected + 1 - visible;
+        }
+    }
+
+    let max_w = list_area.width as usize;
+    let mut lines = Vec::with_capacity(visible);
+
+    for row in 0..visible {
+        let idx = state.scroll + row;
+        let Some(item) = state.filtered.get(idx) else {
+            break;
+        };
+        let is_sel = idx == state.selected;
+        let bg = if is_sel {
+            theme.bg_modal_selected
+        } else {
+            theme.bg_modal
+        };
+
+        let left = format!("{}: {}", item.command.category, item.command.label);
+        let right = item.command.shortcut.as_str();
+        let used = 2 + left.chars().count() + right.chars().count() + 2;
+        let pad = max_w.saturating_sub(used);
+
+        let mut spans = vec![Span::styled(
+            if is_sel { "▎ " } else { "  " },
+            Style::default().fg(theme.accent).bg(bg),
+        )];
+        for (ci, ch) in left.chars().enumerate() {
+            let matched = item.fuzzy.indices.contains(&ci);
+            let is_cat = ci <= item.command.category.len();
+            let fg = if matched {
+                theme.match_highlight
+            } else if is_cat {
+                theme.accent_secondary
+            } else {
+                theme.fg
+            };
+            spans.push(Span::styled(
+                ch.to_string(),
+                Style::default().fg(fg).bg(bg).add_modifier(if matched {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+            ));
+        }
+        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+        if !right.is_empty() {
+            spans.push(Span::styled(
+                format!(" {right} "),
+                Style::default().fg(theme.accent).bg(theme.bg_cursor_line),
+            ));
+        }
+
+        lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.bg_modal)),
+        list_area,
+    );
+
+    let cx = input_inner.x + 3 + state.query.chars().count() as u16;
+    Some((
+        cx.min(input_inner.x + input_inner.width.saturating_sub(1)),
+        input_inner.y,
+    ))
+}
+
+fn render_goto_line(
+    frame: &mut Frame,
+    area: Rect,
+    state: &CommandPaletteState,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    let modal = top_centered_rect(44, 3, area);
+    frame.render_widget(Clear, modal);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Go to Line (Enter to jump) ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border_focused))
+        .style(Style::default().bg(theme.bg_modal));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" Line #: ", Style::default().fg(theme.accent)),
+            Span::styled(state.query.clone(), Style::default().fg(theme.fg)),
+        ])),
+        inner,
+    );
+
+    let cx = inner.x + 9 + state.query.chars().count() as u16;
+    Some((cx.min(inner.x + inner.width.saturating_sub(1)), inner.y))
+}
+
+fn render_shortcuts_help(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut CommandPaletteState,
+    theme: &Theme,
+) {
+    let modal = centered_rect(68, 78, area);
+    frame.render_widget(Clear, modal);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " vcode Keyboard Shortcuts (100% VS Code — Zero Vim Modes) — Esc to close ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border_focused))
+        .style(Style::default().bg(theme.bg_modal));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let visible = inner.height as usize;
+    let max_scroll = SHORTCUT_REFERENCE.len().saturating_sub(visible);
+    if state.scroll > max_scroll {
+        state.scroll = max_scroll;
+    }
+
+    let mut lines = Vec::with_capacity(visible);
+    for entry in SHORTCUT_REFERENCE.iter().skip(state.scroll).take(visible) {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {:<11} ", entry.category),
+                Style::default().fg(theme.accent_secondary),
+            ),
+            Span::styled(
+                format!(" {:<20} ", entry.keys),
+                Style::default()
+                    .fg(theme.accent)
+                    .bg(theme.bg_cursor_line)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("  {}", entry.label), Style::default().fg(theme.fg)),
+        ]));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.bg_modal)),
+        inner,
+    );
+}
+
+fn render_quit_confirm(frame: &mut Frame, area: Rect, state: &CommandPaletteState, theme: &Theme) {
+    let modal = top_centered_rect(64, (8 + state.unsaved_files.len().min(6)) as u16, area);
+    frame.render_widget(Clear, modal);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Unsaved Changes — Quit vcode? ",
+            Style::default()
+                .fg(theme.git_modified)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.git_modified))
+        .style(Style::default().bg(theme.bg_modal));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let mut lines = vec![Line::from(Span::styled(
+        " You have unsaved changes in:",
+        Style::default().fg(theme.fg),
+    ))];
+    for f in state.unsaved_files.iter().take(6) {
+        lines.push(Line::from(Span::styled(
+            format!("   ● {f}"),
+            Style::default()
+                .fg(theme.git_modified)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            " [S] Save All & Quit ",
+            Style::default()
+                .fg(theme.fg_status_accent)
+                .bg(theme.git_added)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            " [D / Enter] Discard & Quit ",
+            Style::default()
+                .fg(theme.fg)
+                .bg(theme.git_deleted)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            " [Esc] Cancel ",
+            Style::default().fg(theme.fg).bg(theme.bg_cursor_line),
+        ),
+    ]));
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.bg_modal)),
+        inner,
+    );
+}

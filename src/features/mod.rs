@@ -1,0 +1,10 @@
+pub mod blockchain;
+pub mod command_palette;
+pub mod diagnostics;
+pub mod editor;
+pub mod explorer;
+pub mod extensions;
+pub mod git;
+pub mod integrated_terminal;
+pub mod quick_open;
+pub mod status_bar;
