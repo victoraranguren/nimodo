@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::features::blockchain::crypto::{SignatureEntry, extract_signatures_and_collisions};
 use crate::features::blockchain::{AccountLayoutReport, SecurityFinding, SecuritySeverity};
 
 /// Solana standard rent calculation: `(data_bytes + 128) * 6_960` lamports (~2 years exempt).
@@ -12,6 +13,20 @@ pub fn analyze_source(
     path: &Path,
     content: &str,
 ) -> (Vec<SecurityFinding>, Vec<AccountLayoutReport>) {
+    let (findings, layouts, _) = analyze_source_full(path, content);
+    (findings, layouts)
+}
+
+/// Full Web3 analysis returning security findings (28 rules backed by the `solana-security-audit` DB),
+/// Anchor Rent / Solidity Storage layouts, and EVM 4-byte selectors / Anchor 8-byte discriminators.
+pub fn analyze_source_full(
+    path: &Path,
+    content: &str,
+) -> (
+    Vec<SecurityFinding>,
+    Vec<AccountLayoutReport>,
+    Vec<SignatureEntry>,
+) {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -21,14 +36,17 @@ pub fn analyze_source(
     match ext.as_str() {
         "sol" => analyze_solidity(path, content),
         "rs" => analyze_solana_rust(path, content),
-        _ => (Vec::new(), Vec::new()),
+        _ => (Vec::new(), Vec::new(), Vec::new()),
     }
 }
 
 /// Strips line comments (`//`), multi-line block comments (`/* ... */`, including nested Rust blocks),
 /// and string literals (`"..."`) while preserving exact 1:1 line indices so static rules never trigger
 /// false positives on comments or string messages.
-fn strip_comments_and_strings(content: &str, nested_block_comments: bool) -> Vec<String> {
+pub(crate) fn strip_comments_and_strings(
+    content: &str,
+    nested_block_comments: bool,
+) -> Vec<String> {
     let bytes = content.as_bytes();
     let mut out = String::with_capacity(content.len());
     let mut i = 0usize;
@@ -114,12 +132,16 @@ fn strip_comments_and_strings(content: &str, nested_block_comments: bool) -> Vec
 }
 
 // ============================================================================
-// Solana / Anchor Static Security & Account Rent Analyzer
+// Solana / Anchor Static Security (Backed by `solana-security-audit` CASO-001..033)
 // ============================================================================
 fn analyze_solana_rust(
     path: &Path,
     content: &str,
-) -> (Vec<SecurityFinding>, Vec<AccountLayoutReport>) {
+) -> (
+    Vec<SecurityFinding>,
+    Vec<AccountLayoutReport>,
+    Vec<SignatureEntry>,
+) {
     let is_solana_file = content.contains("anchor_lang")
         || content.contains("solana_program")
         || content.contains("pinocchio")
@@ -128,18 +150,22 @@ fn analyze_solana_rust(
         || content.contains("#[derive(Accounts)]");
 
     if !is_solana_file {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
 
     let mut findings = Vec::new();
     let mut layouts = Vec::new();
     let raw_lines: Vec<&str> = content.lines().collect();
     let code_lines = strip_comments_and_strings(content, true);
+    let (signatures, _) = extract_signatures_and_collisions(path, &code_lines);
 
+    let path_str = path.to_string_lossy();
+    let is_program_src = path_str.contains("programs/") && path_str.contains("/src/");
     let mut pending_cfg_test = false;
     let mut test_brace_depth = 0i32;
     let mut in_accounts_struct = false;
     let mut accounts_brace_depth = 0i32;
+    let mut error_code_count = 0usize;
 
     for (idx, code_line) in code_lines.iter().enumerate() {
         let trimmed = code_line.trim();
@@ -148,9 +174,26 @@ fn analyze_solana_rust(
             continue;
         }
 
-        // Scope-aware `#[cfg(test)] mod tests { ... }` skipping so code AFTER test blocks is still audited!
+        // Scope-aware `#[cfg(test)] mod tests { ... }` skipping (plus SOL-017 checklist H alert in `programs/`).
         if trimmed.contains("#[cfg(test)]") {
-            pending_cfg_test = true;
+            if is_program_src {
+                findings.push(SecurityFinding {
+                    path: path.to_path_buf(),
+                    line: idx,
+                    col: 0,
+                    rule_id: "SOL-017".to_string(),
+                    chain: "Solana/Anchor".to_string(),
+                    severity: SecuritySeverity::Low,
+                    title: "Inline `#[cfg(test)]` inside `programs/` source (Audit Checklist H)"
+                        .to_string(),
+                    remediation:
+                        "Keep on-chain program sources clean and place integration tests under external `tests/`."
+                            .to_string(),
+                });
+            }
+            if !trimmed.ends_with(';') {
+                pending_cfg_test = true;
+            }
             continue;
         }
         let open_braces = trimmed.matches('{').count() as i32;
@@ -158,6 +201,8 @@ fn analyze_solana_rust(
         if pending_cfg_test {
             if open_braces > 0 {
                 test_brace_depth = open_braces - close_braces;
+                pending_cfg_test = false;
+            } else if trimmed.ends_with(';') {
                 pending_cfg_test = false;
             }
             continue;
@@ -176,7 +221,7 @@ fn analyze_solana_rust(
             accounts_brace_depth += open_braces - close_braces;
         }
 
-        // SOL-001: AccountInfo / UncheckedAccount without `/// CHECK:` comment above.
+        // SOL-001 (CASO-001): AccountInfo / UncheckedAccount without `/// CHECK:` comment above.
         if (trimmed.contains("AccountInfo<") || trimmed.contains("UncheckedAccount<"))
             && !trimmed.starts_with("use ")
             && !has_nearby_check_comment(&raw_lines, idx)
@@ -188,7 +233,7 @@ fn analyze_solana_rust(
                 rule_id: "SOL-001".to_string(),
                 chain: "Solana/Anchor".to_string(),
                 severity: SecuritySeverity::Critical,
-                title: "Unchecked AccountInfo/UncheckedAccount without `/// CHECK:` safety doc"
+                title: "Unchecked AccountInfo/UncheckedAccount without `/// CHECK:` [CASO-001]"
                     .to_string(),
                 remediation:
                     "Prefer typed `Account<'info, T>`, `Signer<'info>`, or document owner/key validation with `/// CHECK: ...`."
@@ -196,7 +241,7 @@ fn analyze_solana_rust(
             });
         }
 
-        // SOL-002: Authority/Admin/Owner field inside `#[derive(Accounts)]` not typed as `Signer`.
+        // SOL-002 (CASO-001): Authority/Admin/Owner field inside `#[derive(Accounts)]` not typed as `Signer`.
         if in_accounts_struct
             && trimmed.contains(':')
             && !trimmed.contains("Signer<")
@@ -220,8 +265,68 @@ fn analyze_solana_rust(
                     rule_id: "SOL-002".to_string(),
                     chain: "Solana/Anchor".to_string(),
                     severity: SecuritySeverity::High,
-                    title: format!("Privileged account `{fname}` is not typed as `Signer<'info>`"),
-                    remediation: "Change field type to `Signer<'info>` or enforce explicit signature verification.".to_string(),
+                    title: format!(
+                        "Privileged account `{fname}` is not typed as `Signer<'info>` [CASO-001]"
+                    ),
+                    remediation:
+                        "Change field type to `Signer<'info>` or enforce explicit signature verification."
+                            .to_string(),
+                });
+            }
+
+            // SOL-008 (CASO-004/011): TokenAccount without `token::mint` or `address =` constraint above.
+            if (ty_part.contains("TokenAccount>") || ty_part.contains("TokenAccount,"))
+                && !has_prior_tokens(
+                    &code_lines,
+                    idx,
+                    &["token::mint", "address =", "associated_token::mint"],
+                    6,
+                )
+            {
+                findings.push(SecurityFinding {
+                    path: path.to_path_buf(),
+                    line: idx,
+                    col: 0,
+                    rule_id: "SOL-008".to_string(),
+                    chain: "Solana/Anchor".to_string(),
+                    severity: SecuritySeverity::Critical,
+                    title: format!(
+                        "TokenAccount `{fname}` missing `token::mint` / `address` binding [CASO-004]"
+                    ),
+                    remediation:
+                        "Bind `token::mint = expected_mint` or `address = state.vault` to prevent fake-mint / vault spoofing."
+                            .to_string(),
+                });
+            }
+
+            // SOL-013 (CASO-030): User TokenAccount missing `token::authority =` (delegate burn/debit risk).
+            let is_user_ata = fname.contains("user")
+                || fname.contains("investor")
+                || fname.contains("staker")
+                || fname.contains("from")
+                || fname.contains("payer");
+            if is_user_ata
+                && (ty_part.contains("TokenAccount>") || ty_part.contains("TokenAccount,"))
+                && !has_prior_tokens(
+                    &code_lines,
+                    idx,
+                    &["token::authority", "associated_token::authority"],
+                    6,
+                )
+            {
+                findings.push(SecurityFinding {
+                    path: path.to_path_buf(),
+                    line: idx,
+                    col: 0,
+                    rule_id: "SOL-013".to_string(),
+                    chain: "Solana/Anchor".to_string(),
+                    severity: SecuritySeverity::High,
+                    title: format!(
+                        "User TokenAccount `{fname}` missing `token::authority` check [CASO-030]"
+                    ),
+                    remediation:
+                        "Add `token::authority = signer` so an SPL delegate cannot burn or debit another user's tokens."
+                            .to_string(),
                 });
             }
         }
@@ -246,7 +351,7 @@ fn analyze_solana_rust(
             });
         }
 
-        // SOL-004: `init_if_needed` re-initialization warning.
+        // SOL-004 (CASO-012): `init_if_needed` re-initialization / silent vault reuse warning.
         if trimmed.contains("init_if_needed") {
             findings.push(SecurityFinding {
                 path: path.to_path_buf(),
@@ -255,14 +360,15 @@ fn analyze_solana_rust(
                 rule_id: "SOL-004".to_string(),
                 chain: "Solana/Anchor".to_string(),
                 severity: SecuritySeverity::High,
-                title: "`init_if_needed` risks re-initialization attacks if state isn't guarded"
+                title: "`init_if_needed` risks re-initialization / silent vault reuse [CASO-012]"
                     .to_string(),
-                remediation: "Verify `account.is_initialized` guard or split into separate `init` and `update` instructions."
-                    .to_string(),
+                remediation:
+                    "Prefer strict `init` or guard with `account.is_initialized` and split init/update instructions."
+                        .to_string(),
             });
         }
 
-        // SOL-005: Unchecked arithmetic (`+=`, `-=`, `*=`, `/=`) on lamports/balances/amounts.
+        // SOL-005 (CASO-033): Unchecked arithmetic on lamports/balances/amounts.
         if (trimmed.contains(" + ")
             || trimmed.contains(" - ")
             || trimmed.contains(" * ")
@@ -277,7 +383,8 @@ fn analyze_solana_rust(
                 || trimmed.contains("supply")
                 || trimmed.contains("price")
                 || trimmed.contains("fee")
-                || trimmed.contains("shares"))
+                || trimmed.contains("shares")
+                || trimmed.contains("reward"))
         {
             findings.push(SecurityFinding {
                 path: path.to_path_buf(),
@@ -286,7 +393,7 @@ fn analyze_solana_rust(
                 rule_id: "SOL-005".to_string(),
                 chain: "Solana/Anchor".to_string(),
                 severity: SecuritySeverity::High,
-                title: "Potential unchecked arithmetic on financial variable".to_string(),
+                title: "Potential unchecked arithmetic on financial variable [CASO-033]".to_string(),
                 remediation:
                     "Use `.checked_add()` / `.checked_sub()` / `.checked_mul()` and map `None` to `ErrorCode::MathOverflow`."
                         .to_string(),
@@ -312,7 +419,7 @@ fn analyze_solana_rust(
             });
         }
 
-        // SOL-007: PDA `seeds = [...]` without `bump` constraint nearby.
+        // SOL-007 (CASO-002): PDA `seeds = [...]` without `bump` constraint nearby.
         if trimmed.contains("seeds =") && !has_nearby_token_owned(&code_lines, idx, "bump", 5) {
             findings.push(SecurityFinding {
                 path: path.to_path_buf(),
@@ -321,9 +428,213 @@ fn analyze_solana_rust(
                 rule_id: "SOL-007".to_string(),
                 chain: "Solana/Anchor".to_string(),
                 severity: SecuritySeverity::Medium,
-                title: "PDA `seeds = [...]` without canonical `bump` verification".to_string(),
-                remediation: "Add `bump` or `bump = account.bump` inside `#[account(...)]` to enforce the canonical PDA."
+                title: "PDA `seeds = [...]` without canonical `bump` verification [CASO-002]"
                     .to_string(),
+                remediation:
+                    "Add `bump` or `bump = account.bump` inside `#[account(...)]` to enforce the canonical PDA."
+                        .to_string(),
+            });
+        }
+
+        // SOL-009 (CASO-005): Pyth oracle price read without confidence interval bound check.
+        if (trimmed.contains("get_price_no_older_than")
+            || trimmed.contains("get_price_unchecked")
+            || trimmed.contains("price_update.get_price"))
+            && !has_nearby_any_token(&code_lines, idx, &["conf", "confidence"], 12)
+        {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: 0,
+                rule_id: "SOL-009".to_string(),
+                chain: "Solana/Anchor".to_string(),
+                severity: SecuritySeverity::High,
+                title: "Pyth oracle price used without confidence (`conf`) bound check [CASO-005]"
+                    .to_string(),
+                remediation:
+                    "Enforce `price.conf * MAX_CONF_BPS <= price.price.unsigned_abs()` and reject stale or non-positive prices."
+                        .to_string(),
+            });
+        }
+
+        // SOL-010 (CASO-010): Token-2022 / `remaining_accounts` CPI without explicit program/account checks.
+        if trimmed.contains("remaining_accounts")
+            && !has_nearby_any_token(&code_lines, idx, &["owner", "key()", "require_keys_eq"], 8)
+        {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: raw_line.find("remaining_accounts").unwrap_or(0),
+                rule_id: "SOL-010".to_string(),
+                chain: "Solana/Anchor".to_string(),
+                severity: SecuritySeverity::High,
+                title: "`remaining_accounts` consumed without explicit owner/key check [CASO-010]"
+                    .to_string(),
+                remediation:
+                    "Validate every remaining account's `key()` / `owner` (or resolve Token-2022 transfer-hook metas strictly)."
+                        .to_string(),
+            });
+        }
+
+        // SOL-011 (CASO-021): Donation attack — exact equality or threshold on live token vault balance `.amount`.
+        if (trimmed.contains("vault.amount ==")
+            || trimmed.contains("vault.amount >=")
+            || trimmed.contains("treasury.amount ==")
+            || trimmed.contains("_vault.amount =="))
+            && !trimmed.starts_with("msg!")
+        {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: 0,
+                rule_id: "SOL-011".to_string(),
+                chain: "Solana/Anchor".to_string(),
+                severity: SecuritySeverity::High,
+                title:
+                    "State logic relies on raw `vault.amount` (SPL donation attack freeze) [CASO-021]"
+                        .to_string(),
+                remediation:
+                    "Track accounting in program state (e.g. `state.amount_raised`) instead of `vault.amount`, and avoid exact `==` goal checks."
+                        .to_string(),
+            });
+        }
+
+        // SOL-012 (CASO-024/026): Floating-point `f64`/`f32` math on-chain.
+        if !trimmed.starts_with("use ")
+            && (trimmed.contains(": f64")
+                || trimmed.contains(": f32")
+                || trimmed.contains("as f64")
+                || trimmed.contains("as f32"))
+        {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: raw_line
+                    .find("f64")
+                    .or_else(|| raw_line.find("f32"))
+                    .unwrap_or(0),
+                rule_id: "SOL-012".to_string(),
+                chain: "Solana/Anchor".to_string(),
+                severity: SecuritySeverity::High,
+                title: "Floating-point (`f64`/`f32`) math on-chain causes truncation/rounding loss [CASO-024/026]"
+                    .to_string(),
+                remediation:
+                    "Use integer base units (`u64`/`u128`), multiply before dividing with `checked_*`, and convert back via `u64::try_from`."
+                        .to_string(),
+            });
+        }
+
+        // SOL-014 (CASO-013/027): Financial ix accepting `amount: u64` without `amount > 0` guard nearby.
+        if trimmed.starts_with("pub fn ")
+            && (trimmed.contains("invest")
+                || trimmed.contains("stake")
+                || trimmed.contains("deposit")
+                || trimmed.contains("withdraw")
+                || trimmed.contains("buy")
+                || trimmed.contains("swap"))
+            && trimmed.contains("amount: u64")
+            && !has_forward_any_token(
+                &code_lines,
+                idx,
+                &["amount > 0", "amount == 0", "amount != 0"],
+                12,
+            )
+        {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: raw_line.find("amount").unwrap_or(0),
+                rule_id: "SOL-014".to_string(),
+                chain: "Solana/Anchor".to_string(),
+                severity: SecuritySeverity::Medium,
+                title: "Financial instruction accepts `amount: u64` without `amount > 0` check [CASO-013/027]"
+                    .to_string(),
+                remediation:
+                    "Add `require!(amount > 0, ErrorCode::InvalidAmount);` at the start of the instruction."
+                        .to_string(),
+            });
+        }
+
+        // SOL-015 (CASO-031/032/033): Multiple `#[error_code]`, `is_mutable: true`, or `println!`/`print!` on-chain.
+        if trimmed.contains("#[error_code]") {
+            error_code_count += 1;
+            if error_code_count > 1 {
+                findings.push(SecurityFinding {
+                    path: path.to_path_buf(),
+                    line: idx,
+                    col: 0,
+                    rule_id: "SOL-015".to_string(),
+                    chain: "Solana/Anchor".to_string(),
+                    severity: SecuritySeverity::Medium,
+                    title: "Multiple `#[error_code]` enums collide at Anchor error code 6000 [CASO-032]"
+                        .to_string(),
+                    remediation: "Consolidate all program errors into a single `#[error_code]` enum."
+                        .to_string(),
+                });
+            }
+        }
+        if trimmed.contains("println!(") || trimmed.contains("print!(") {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: raw_line.find("print").unwrap_or(0),
+                rule_id: "SOL-015".to_string(),
+                chain: "Solana/Anchor".to_string(),
+                severity: SecuritySeverity::Low,
+                title: "`print!`/`println!` does not emit on-chain Solana logs [CASO-033]"
+                    .to_string(),
+                remediation: "Replace `print!`/`println!` with `msg!(...)`.".to_string(),
+            });
+        }
+        if trimmed.contains("is_mutable: true") || trimmed.contains("is_mutable = true") {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: 0,
+                rule_id: "SOL-015".to_string(),
+                chain: "Solana/Anchor".to_string(),
+                severity: SecuritySeverity::Low,
+                title: "Token metadata created with `is_mutable: true` [CASO-031]".to_string(),
+                remediation:
+                    "Verify if mutable metadata is intentional (use multisig update authority or set `is_mutable: false`)."
+                        .to_string(),
+            });
+        }
+
+        // SOL-016 (Checklist D): Division before multiplication (` / ` before ` * ` on same line).
+        if let (Some(div_pos), Some(mul_pos)) = (trimmed.find(" / "), trimmed.find(" * "))
+            && div_pos < mul_pos
+            && !trimmed.starts_with("use ")
+        {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: div_pos,
+                rule_id: "SOL-016".to_string(),
+                chain: "Solana/Anchor".to_string(),
+                severity: SecuritySeverity::Medium,
+                title: "Division before multiplication loses integer precision (Checklist D)"
+                    .to_string(),
+                remediation:
+                    "Multiply first in `u128` (`checked_mul`) before dividing (`checked_div`) to preserve precision."
+                        .to_string(),
+            });
+        }
+
+        // SOL-018 (CASO-029): Hardcoded secret key / `Keypair::from_bytes`.
+        if trimmed.contains("Keypair::from_bytes(") || trimmed.contains("from_base58_string(") {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: 0,
+                rule_id: "SOL-018".to_string(),
+                chain: "Solana/Anchor".to_string(),
+                severity: SecuritySeverity::Critical,
+                title: "Possible hardcoded keypair/secret key material in source [CASO-029]"
+                    .to_string(),
+                remediation:
+                    "Never embed private keys in code or committed logs; load signers from secure environment/wallet."
+                        .to_string(),
             });
         }
 
@@ -339,7 +650,7 @@ fn analyze_solana_rust(
         }
     }
 
-    (findings, layouts)
+    (findings, layouts, signatures)
 }
 
 fn parse_anchor_account_struct(
@@ -439,16 +750,22 @@ fn estimate_borsh_size(ty: &str) -> (usize, bool) {
 }
 
 // ============================================================================
-// Solidity / EVM Static Security & Storage Slot Packing Analyzer
+// Solidity / EVM Static Security, Selector Collisions & Storage Slot Packing
 // ============================================================================
 fn analyze_solidity(
     path: &Path,
     content: &str,
-) -> (Vec<SecurityFinding>, Vec<AccountLayoutReport>) {
+) -> (
+    Vec<SecurityFinding>,
+    Vec<AccountLayoutReport>,
+    Vec<SignatureEntry>,
+) {
     let mut findings = Vec::new();
     let mut layouts = Vec::new();
     let raw_lines: Vec<&str> = content.lines().collect();
     let code_lines = strip_comments_and_strings(content, false);
+    let (signatures, collision_findings) = extract_signatures_and_collisions(path, &code_lines);
+    findings.extend(collision_findings);
 
     for (idx, code_line) in code_lines.iter().enumerate() {
         let trimmed = code_line.trim();
@@ -578,6 +895,80 @@ fn analyze_solidity(
             });
         }
 
+        // EVM-008: `ecrecover(` without zero-address check nearby.
+        if trimmed.contains("ecrecover(")
+            && !has_forward_any_token(&code_lines, idx, &["address(0)", "ECDSA"], 8)
+        {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: raw_line.find("ecrecover").unwrap_or(0),
+                rule_id: "EVM-008".to_string(),
+                chain: "Solidity/EVM".to_string(),
+                severity: SecuritySeverity::High,
+                title: "`ecrecover()` without `!= address(0)` check (invalid sig returns zero address)"
+                    .to_string(),
+                remediation:
+                    "Check `signer != address(0)` or prefer OpenZeppelin `ECDSA.recover` to guard against malleability."
+                        .to_string(),
+            });
+        }
+
+        // EVM-009: `abi.encodePacked(` with multiple arguments (dynamic hash collision risk).
+        if let Some(pos) = trimmed.find("abi.encodePacked(")
+            && trimmed[pos..].contains(',')
+        {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: raw_line.find("abi.encodePacked").unwrap_or(0),
+                rule_id: "EVM-009".to_string(),
+                chain: "Solidity/EVM".to_string(),
+                severity: SecuritySeverity::Medium,
+                title: "`abi.encodePacked()` with multiple arguments risks hash collisions"
+                    .to_string(),
+                remediation:
+                    "Use `abi.encode(...)` when hashing multiple dynamic arguments (string/bytes/arrays)."
+                        .to_string(),
+            });
+        }
+
+        // EVM-010: Division before multiplication loses precision.
+        if let (Some(div_pos), Some(mul_pos)) = (trimmed.find(" / "), trimmed.find(" * "))
+            && div_pos < mul_pos
+        {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: div_pos,
+                rule_id: "EVM-010".to_string(),
+                chain: "Solidity/EVM".to_string(),
+                severity: SecuritySeverity::Medium,
+                title: "Division before multiplication causes integer precision loss".to_string(),
+                remediation: "Multiply numerators before dividing (`(a * b) / c`).".to_string(),
+            });
+        }
+
+        // EVM-011: Raw ERC20 `.transferFrom(` / `.approve(` without SafeERC20.
+        if (trimmed.contains(".transferFrom(") || trimmed.contains(".approve("))
+            && !trimmed.contains("safeTransferFrom")
+            && !trimmed.contains("forceApprove")
+            && !trimmed.contains("safeIncreaseAllowance")
+        {
+            findings.push(SecurityFinding {
+                path: path.to_path_buf(),
+                line: idx,
+                col: 0,
+                rule_id: "EVM-011".to_string(),
+                chain: "Solidity/EVM".to_string(),
+                severity: SecuritySeverity::Medium,
+                title: "Raw ERC-20 `.transferFrom()`/`.approve()` without `SafeERC20`".to_string(),
+                remediation:
+                    "Use OpenZeppelin `SafeERC20` (`safeTransferFrom` / `forceApprove`) to handle non-standard tokens like USDT."
+                        .to_string(),
+            });
+        }
+
         // Inline Solidity Contract Storage Slot Packing Lens!
         if (trimmed.starts_with("contract ") || trimmed.starts_with("abstract contract "))
             && trimmed.contains('{')
@@ -587,7 +978,7 @@ fn analyze_solidity(
         }
     }
 
-    (findings, layouts)
+    (findings, layouts, signatures)
 }
 
 fn analyze_solidity_contract_storage(
@@ -679,7 +1070,7 @@ fn analyze_solidity_contract_storage(
     })
 }
 
-fn solidity_slot_bytes(ty: &str) -> Option<usize> {
+pub(crate) fn solidity_slot_bytes(ty: &str) -> Option<usize> {
     match ty {
         "bool" | "uint8" | "int8" | "bytes1" => Some(1),
         "uint16" | "int16" | "bytes2" => Some(2),
@@ -719,6 +1110,28 @@ fn has_nearby_token_owned(lines: &[String], idx: usize, token: &str, radius: usi
     let start = idx.saturating_sub(radius);
     let end = (idx + radius + 1).min(lines.len());
     lines[start..end].iter().any(|l| l.contains(token))
+}
+
+fn has_nearby_any_token(lines: &[String], idx: usize, tokens: &[&str], radius: usize) -> bool {
+    let start = idx.saturating_sub(radius);
+    let end = (idx + radius + 1).min(lines.len());
+    lines[start..end]
+        .iter()
+        .any(|l| tokens.iter().any(|tok| l.contains(tok)))
+}
+
+fn has_prior_tokens(lines: &[String], idx: usize, tokens: &[&str], lookback: usize) -> bool {
+    let start = idx.saturating_sub(lookback);
+    lines[start..=idx]
+        .iter()
+        .any(|l| tokens.iter().any(|tok| l.contains(tok)))
+}
+
+fn has_forward_any_token(lines: &[String], idx: usize, tokens: &[&str], lookahead: usize) -> bool {
+    let end = (idx + lookahead + 1).min(lines.len());
+    lines[idx..end]
+        .iter()
+        .any(|l| tokens.iter().any(|tok| l.contains(tok)))
 }
 
 #[cfg(test)]
@@ -828,5 +1241,80 @@ pub fn prod_handler() {
         assert_eq!(rs_findings.len(), 1);
         assert_eq!(rs_findings[0].rule_id, "SOL-003");
         assert_eq!(rs_findings[0].line, 9);
+    }
+
+    #[test]
+    fn detects_solana_security_audit_db_cases_and_evm_v2_rules() {
+        let solana = r#"
+use anchor_lang::prelude::*;
+use anchor_spl::token::TokenAccount;
+
+#[derive(Accounts)]
+pub struct Invest<'info> {
+    #[account(mut)]
+    pub user_token: Account<'info, TokenAccount>,
+    #[account(mut)]
+    pub vault: Account<'info, TokenAccount>,
+}
+
+#[program]
+pub mod cubico_like {
+    use super::*;
+    pub fn invest(ctx: Context<Invest>, amount: u64, token_price: f64) -> Result<()> {
+        let price = price_update.get_price_no_older_than(&clock, 60)?;
+        let shares = amount / 100 * 50;
+        if ctx.accounts.vault.amount == 1000 {
+            println!("funded!");
+        }
+        for acc in ctx.remaining_accounts {
+            let _ = acc;
+        }
+        Ok(())
+    }
+}
+
+#[error_code]
+pub enum ErrA { A }
+#[error_code]
+pub enum ErrB { B }
+"#;
+        let (sol_findings, _, sol_sigs) =
+            analyze_source_full(&PathBuf::from("programs/vault/src/lib.rs"), solana);
+        for rule in [
+            "SOL-008", "SOL-009", "SOL-010", "SOL-011", "SOL-012", "SOL-013", "SOL-014", "SOL-015",
+            "SOL-016",
+        ] {
+            assert!(
+                sol_findings.iter().any(|f| f.rule_id == rule),
+                "expected {rule} to trigger from solana-security-audit DB"
+            );
+        }
+        assert!(
+            sol_sigs
+                .iter()
+                .any(|s| s.name == "invest" && s.kind == "instruction")
+        );
+
+        let evm = r#"
+pragma solidity 0.8.28;
+contract Pool {
+    function verify(bytes32 h, uint8 v, bytes32 r, bytes32 s) external pure returns (address) {
+        bytes32 k = keccak256(abi.encodePacked(h, v));
+        return ecrecover(k, v, r, s);
+    }
+    function pull(address token, address from, uint256 amt) external {
+        uint256 fee = amt / 100 * 5;
+        IERC20(token).transferFrom(from, address(this), fee);
+    }
+}
+"#;
+        let (evm_findings, _, evm_sigs) = analyze_source_full(&PathBuf::from("src/Pool.sol"), evm);
+        for rule in ["EVM-008", "EVM-009", "EVM-010", "EVM-011"] {
+            assert!(
+                evm_findings.iter().any(|f| f.rule_id == rule),
+                "expected {rule} to trigger"
+            );
+        }
+        assert_eq!(evm_sigs.len(), 2);
     }
 }

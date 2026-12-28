@@ -13,11 +13,14 @@ use crate::core::config::UserConfig;
 use crate::core::keymap::{map_editor_key, map_global_shortcut};
 use crate::core::theme::{Theme, ThemeId};
 use crate::core::zoom::{apply_terminal_zoom, clamp_zoom, zoom_percent};
+use crate::features::blockchain::fixes::{apply_web3_quick_fix, auto_pack_solidity_storage};
+use crate::features::blockchain::pda_map::evaluate_web3_converter;
+use crate::features::blockchain::test_runner::detect_test_at_cursor;
 use crate::features::blockchain::view::render_blockchain_modal;
-use crate::features::blockchain::{BlockchainState, WorkbenchMode};
+use crate::features::blockchain::{BlockchainState, BlockchainTab, WorkbenchMode};
 use crate::features::command_palette::view::render_overlay;
 use crate::features::command_palette::{
-    CommandPaletteState, IconThemeChoice, OverlayKind, ThemePickerChoice,
+    BrowserSelection, CommandPaletteState, IconThemeChoice, OverlayKind, ThemePickerChoice,
 };
 use crate::features::diagnostics::DiagnosticsState;
 use crate::features::diagnostics::view::render_problems_panel;
@@ -39,6 +42,9 @@ use crate::features::quick_open::QuickOpenState;
 use crate::features::quick_open::view::render_quick_open;
 use crate::features::status_bar::view::{StatusBarGeometry, render_status_bar};
 use crate::features::status_bar::{StatusBarState, ToastKind};
+use crate::shared::context_menu::{
+    ContextMenuAction, ContextMenuState, EditorWeb3Context, render_context_menu,
+};
 use crate::shared::icon_theme::VsCodeIconTheme;
 use crate::shared::icons::IconMode;
 use crate::shared::rect_ext::contains_point;
@@ -96,6 +102,7 @@ pub struct App {
     pub status: StatusBarState,
     pub status_geom: StatusBarGeometry,
     pub clipboard: ClipboardService,
+    pub context_menu: Option<ContextMenuState>,
     pub should_quit: bool,
     theme_backup: Option<(ThemeId, Theme)>,
     icon_theme_backup: Option<Option<VsCodeIconTheme>>,
@@ -188,6 +195,7 @@ impl App {
             status: StatusBarState::default(),
             status_geom: StatusBarGeometry::default(),
             clipboard: ClipboardService::new(),
+            context_menu: None,
             should_quit: false,
             theme_backup: None,
             icon_theme_backup: None,
@@ -221,6 +229,17 @@ impl App {
 
         if self.git.take_blame_dirty() {
             dirty = true;
+        }
+
+        if self.blockchain.take_gas_dirty() {
+            dirty = true;
+            self.status.notify(
+                format!(
+                    "Foundry Gas Report loaded ({} functions) ⛽",
+                    self.blockchain.gas_reports.len()
+                ),
+                ToastKind::Success,
+            );
         }
 
         if self.media.take_dirty() {
@@ -571,6 +590,9 @@ impl App {
             );
         } else if self.palette.open.is_some() {
             cursor_target = render_overlay(frame, root_area, &mut self.palette, &theme);
+        } else if let Some(menu) = &mut self.context_menu {
+            render_context_menu(frame, root_area, menu, &theme);
+            cursor_target = None;
         }
 
         if let Some((cx, cy)) = cursor_target {
@@ -591,6 +613,10 @@ impl App {
 
     fn handle_paste(&mut self, text: &str) {
         let single = text.trim_end_matches(['\r', '\n']);
+        if self.blockchain.modal_open && self.blockchain.tab == BlockchainTab::Converter {
+            self.blockchain.converter_input.push_str(single);
+            return;
+        }
         if self.extensions.open {
             self.extensions.query.push_str(single);
             return;
@@ -615,6 +641,14 @@ impl App {
             self.palette.query.push_str(single);
             self.palette.refresh_icon_themes();
             self.preview_selected_icon_theme();
+            return;
+        }
+        if matches!(
+            self.palette.open,
+            Some(OverlayKind::OpenFile | OverlayKind::OpenFolder)
+        ) {
+            self.palette.query.push_str(single);
+            self.palette.refresh_browser();
             return;
         }
         if self.palette.open == Some(OverlayKind::GoToLine) {
@@ -691,6 +725,35 @@ impl App {
         if self.palette.open.is_some() {
             self.handle_palette_key(key);
             return;
+        }
+
+        // 1b. Right-click floating context menu.
+        if let Some(menu) = &mut self.context_menu {
+            match key.code {
+                KeyCode::Esc => {
+                    self.context_menu = None;
+                    return;
+                }
+                KeyCode::Up => {
+                    menu.move_up();
+                    return;
+                }
+                KeyCode::Down => {
+                    menu.move_down();
+                    return;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let action = menu.selected_action();
+                    self.context_menu = None;
+                    if let Some(action) = action {
+                        self.execute_context_menu_action(action);
+                    }
+                    return;
+                }
+                _ => {
+                    self.context_menu = None;
+                }
+            }
         }
 
         // 2. Inline Explorer prompt.
@@ -953,30 +1016,126 @@ impl App {
     }
 
     fn handle_blockchain_modal_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if key.code == KeyCode::Esc {
+            self.blockchain.close_modal();
+            return;
+        }
+        if key.code == KeyCode::Tab {
+            self.blockchain.cycle_tab();
+            return;
+        }
+
+        // Interactive typing in Tab 4 (`Web3 Calc`).
+        if self.blockchain.tab == BlockchainTab::Converter {
+            match key.code {
+                KeyCode::Backspace => {
+                    self.blockchain.converter_input.pop();
+                }
+                KeyCode::Char('u' | 'U') if ctrl => {
+                    self.blockchain.converter_input.clear();
+                }
+                KeyCode::Enter => {
+                    let res = evaluate_web3_converter(&self.blockchain.converter_input);
+                    if let Some((_, val)) = res.get(1).or_else(|| res.first()) {
+                        self.clipboard.set_text(val);
+                        self.status
+                            .notify(format!("Copied `{val}` ✓"), ToastKind::Success);
+                    }
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.blockchain.converter_input.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         match key.code {
-            KeyCode::Esc => self.blockchain.close_modal(),
+            KeyCode::Char('1') => self.blockchain.tab = BlockchainTab::Findings,
+            KeyCode::Char('2') => self.blockchain.tab = BlockchainTab::IxPdaMap,
+            KeyCode::Char('3') => self.blockchain.tab = BlockchainTab::SelectorsLayouts,
+            KeyCode::Char('4') => self.blockchain.tab = BlockchainTab::Converter,
             KeyCode::Up => self.blockchain.move_up(),
             KeyCode::Down => self.blockchain.move_down(),
-            KeyCode::Char('m') | KeyCode::Char('M') => {
+            KeyCode::Char('m' | 'M') => {
                 self.dispatch(Action::ToggleBlockchainMode);
             }
-            KeyCode::Char('r') | KeyCode::Char('R') => {
+            KeyCode::Char('r' | 'R') => {
                 self.blockchain.analyze_workspace(&self.workspace_root);
                 self.status
                     .notify("Blockchain security scan refreshed", ToastKind::Info);
             }
-            KeyCode::Char('e') | KeyCode::Char('E') => {
+            KeyCode::Char('e' | 'E') => {
                 self.dispatch(Action::ExportAuditReport);
             }
-            KeyCode::Enter => {
+            KeyCode::Char('f' | 'F') if self.blockchain.tab == BlockchainTab::Findings => {
                 if let Some(f) = self.blockchain.selected_finding().cloned() {
                     self.blockchain.close_modal();
                     self.open_file(&f.path, Some(f.line + 1));
-                    if let Some(doc) = self.editor.active_doc_mut() {
-                        doc.cursor.col = f.col.min(doc.line_len(doc.cursor.line));
+                    if let Some(doc) = self.editor.active_doc_mut()
+                        && let Some(msg) = apply_web3_quick_fix(doc, f.line, &f.rule_id)
+                    {
+                        self.status.notify(msg, ToastKind::Success);
+                    } else {
+                        self.status.notify(
+                            format!("No auto-fix for {} — jumped to line", f.rule_id),
+                            ToastKind::Info,
+                        );
                     }
                 }
             }
+            KeyCode::Char('p' | 'P') => {
+                self.blockchain.close_modal();
+                self.dispatch(Action::Web3AutoPackStorage);
+            }
+            KeyCode::Char('c' | 'C') => match self.blockchain.tab {
+                BlockchainTab::IxPdaMap => {
+                    if let Some(ix) = self.blockchain.selected_instruction() {
+                        let text = format!("{} {}", ix.discriminator_hex, ix.discriminator_bytes);
+                        self.clipboard.set_text(&text);
+                        self.status.notify(
+                            format!("Copied Anchor discriminator `{}` ✓", ix.discriminator_hex),
+                            ToastKind::Success,
+                        );
+                    }
+                }
+                BlockchainTab::SelectorsLayouts => {
+                    if let Some(sig) = self.blockchain.selected_signature() {
+                        let text = sig.hex_id.clone();
+                        self.clipboard.set_text(&text);
+                        self.status
+                            .notify(format!("Copied `{text}` ✓"), ToastKind::Success);
+                    }
+                }
+                _ => {}
+            },
+            KeyCode::Enter => match self.blockchain.tab {
+                BlockchainTab::Findings => {
+                    if let Some(f) = self.blockchain.selected_finding().cloned() {
+                        self.blockchain.close_modal();
+                        self.open_file(&f.path, Some(f.line + 1));
+                        if let Some(doc) = self.editor.active_doc_mut() {
+                            doc.cursor.col = f.col.min(doc.line_len(doc.cursor.line));
+                        }
+                    }
+                }
+                BlockchainTab::IxPdaMap => {
+                    if let Some(ix) = self.blockchain.selected_instruction().cloned() {
+                        self.blockchain.close_modal();
+                        self.open_file(&ix.path, Some(ix.line + 1));
+                    }
+                }
+                BlockchainTab::SelectorsLayouts => {
+                    if let Some(sig) = self.blockchain.selected_signature().cloned() {
+                        self.blockchain.close_modal();
+                        self.open_file(&sig.path, Some(sig.line + 1));
+                    }
+                }
+                BlockchainTab::Converter => {}
+            },
             _ => {}
         }
     }
@@ -1071,6 +1230,34 @@ impl App {
                 }
                 KeyCode::Up => self.palette.move_up(),
                 KeyCode::Down => self.palette.move_down(),
+                _ => {}
+            },
+            Some(OverlayKind::OpenFile | OverlayKind::OpenFolder) => match key.code {
+                KeyCode::Esc => self.palette.close(),
+                KeyCode::Up => self.palette.move_up(),
+                KeyCode::Down => self.palette.move_down(),
+                KeyCode::Enter if ctrl && self.palette.open == Some(OverlayKind::OpenFolder) => {
+                    if let Some(sel) = self.palette.browser_confirm_current_folder() {
+                        self.apply_browser_selection(sel);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(sel) = self.palette.browser_activate_selected() {
+                        self.apply_browser_selection(sel);
+                    }
+                }
+                KeyCode::Backspace => {
+                    if self.palette.query.is_empty() {
+                        self.palette.browser_go_parent();
+                    } else {
+                        self.palette.query.pop();
+                        self.palette.refresh_browser();
+                    }
+                }
+                KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                    self.palette.query.push(c);
+                    self.palette.refresh_browser();
+                }
                 _ => {}
             },
             Some(OverlayKind::GoToLine) => match key.code {
@@ -1177,20 +1364,41 @@ impl App {
             KeyCode::Esc => {
                 self.explorer.prompt = None;
             }
-            KeyCode::Enter => match self.explorer.confirm_prompt() {
-                Ok((msg, maybe_file)) => {
-                    if !msg.is_empty() {
-                        self.status.notify(msg, ToastKind::Success);
+            KeyCode::Enter => {
+                let renamed_from = match self.explorer.prompt.as_ref().map(|p| (&p.kind, &p.input))
+                {
+                    Some((ExplorerPromptKind::Rename(old_path), input)) => {
+                        let trimmed = input.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            let new_path = old_path
+                                .parent()
+                                .unwrap_or(&self.workspace_root)
+                                .join(trimmed);
+                            Some((old_path.clone(), old_path.canonicalize().ok(), new_path))
+                        }
                     }
-                    self.git.refresh_workspace(&self.workspace_root);
-                    if let Some(path) = maybe_file {
-                        self.open_file(&path, None);
+                    _ => None,
+                };
+                match self.explorer.confirm_prompt() {
+                    Ok((msg, maybe_file)) => {
+                        if let Some((old_path, old_canon, new_path)) = renamed_from {
+                            self.sync_moved_open_tabs(&old_path, old_canon.as_deref(), &new_path);
+                        }
+                        if !msg.is_empty() {
+                            self.status.notify(msg, ToastKind::Success);
+                        }
+                        self.git.refresh_workspace(&self.workspace_root);
+                        if let Some(path) = maybe_file {
+                            self.open_file(&path, None);
+                        }
+                    }
+                    Err(e) => {
+                        self.status.notify(e.to_string(), ToastKind::Error);
                     }
                 }
-                Err(e) => {
-                    self.status.notify(e.to_string(), ToastKind::Error);
-                }
-            },
+            }
             KeyCode::Backspace if !is_delete_confirm => {
                 if let Some(prompt) = &mut self.explorer.prompt {
                     prompt.input.pop();
@@ -1210,6 +1418,25 @@ impl App {
     }
 
     fn handle_explorer_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && !alt {
+            match key.code {
+                KeyCode::Char('c' | 'C') => {
+                    self.execute_context_menu_action(ContextMenuAction::ExplorerCopy);
+                    return;
+                }
+                KeyCode::Char('x' | 'X') => {
+                    self.execute_context_menu_action(ContextMenuAction::ExplorerCut);
+                    return;
+                }
+                KeyCode::Char('v' | 'V') => {
+                    self.execute_context_menu_action(ContextMenuAction::ExplorerPaste);
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Up => self.explorer.move_up(),
             KeyCode::Down => self.explorer.move_down(),
@@ -1395,6 +1622,10 @@ impl App {
         if self.palette.open.is_some() {
             let is_theme_picker = self.palette.open == Some(OverlayKind::ThemePicker);
             let is_icon_picker = self.palette.open == Some(OverlayKind::IconThemePicker);
+            let is_browser = matches!(
+                self.palette.open,
+                Some(OverlayKind::OpenFile | OverlayKind::OpenFolder)
+            );
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
                     self.palette.move_up();
@@ -1436,9 +1667,76 @@ impl App {
                         self.cancel_icon_theme_picker();
                     }
                 }
+                MouseEventKind::Down(MouseButton::Left) if is_browser => {
+                    if contains_point(self.palette.browser_confirm_btn_rect, col, row) {
+                        if let Some(sel) = self.palette.browser_confirm_current_folder() {
+                            self.apply_browser_selection(sel);
+                        }
+                    } else if contains_point(self.palette.list_area, col, row) {
+                        let rel = (row - self.palette.list_area.y) as usize;
+                        let idx = self.palette.scroll + rel;
+                        if idx < self.palette.browser_entries.len() {
+                            self.palette.selected = idx;
+                            if let Some(sel) = self.palette.browser_activate_selected() {
+                                self.apply_browser_selection(sel);
+                            }
+                        }
+                    } else if !contains_point(self.palette.modal_area, col, row) {
+                        self.palette.close();
+                    }
+                }
                 _ => {}
             }
             return;
+        }
+
+        // Active right-click context menu intercepts clicks, hover, and scroll.
+        if self.context_menu.is_some() {
+            match mouse.kind {
+                MouseEventKind::Moved => {
+                    if let Some(menu) = &mut self.context_menu {
+                        menu.hover_at(col, row);
+                    }
+                    return;
+                }
+                MouseEventKind::ScrollUp => {
+                    if let Some(menu) = &mut self.context_menu {
+                        menu.move_up();
+                    }
+                    return;
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(menu) = &mut self.context_menu {
+                        menu.move_down();
+                    }
+                    return;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let hit_action = self.context_menu.as_ref().and_then(|menu| {
+                        menu.item_index_at(col, row).and_then(|idx| {
+                            let mut clone = menu.clone();
+                            clone.selected = idx;
+                            clone.selected_action()
+                        })
+                    });
+                    let inside_menu = self
+                        .context_menu
+                        .as_ref()
+                        .is_some_and(|menu| contains_point(menu.menu_rect, col, row));
+                    if let Some(action) = hit_action {
+                        self.context_menu = None;
+                        self.execute_context_menu_action(action);
+                    } else if !inside_menu {
+                        self.context_menu = None;
+                    }
+                    return;
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    // Close current menu and fall through so right-clicking elsewhere reopens it cleanly.
+                    self.context_menu = None;
+                }
+                _ => return,
+            }
         }
 
         match mouse.kind {
@@ -1511,20 +1809,38 @@ impl App {
                     }
                 }
 
-                // 2. Sidebar Explorer list.
-                if self.explorer.visible
-                    && contains_point(self.explorer.geometry.list_area, col, row)
-                {
-                    self.focus = Focus::Explorer;
-                    let rel_row = (row - self.explorer.geometry.list_area.y) as usize;
-                    let idx = self.explorer.scroll + rel_row;
-                    if idx < self.explorer.entries.len() {
-                        self.explorer.selected = idx;
-                        if let Some(path) = self.explorer.activate_selected() {
-                            self.open_file(&path, None);
-                        }
+                // 2. Sidebar Explorer toolbar buttons & file tree list.
+                if self.explorer.visible {
+                    if contains_point(self.explorer.geometry.open_folder_btn_rect, col, row) {
+                        self.dispatch(Action::OpenFolderDialog);
+                        return;
                     }
-                    return;
+                    if contains_point(self.explorer.geometry.open_file_btn_rect, col, row) {
+                        self.dispatch(Action::OpenFileDialog);
+                        return;
+                    }
+                    if contains_point(self.explorer.geometry.new_file_btn_rect, col, row) {
+                        self.focus = Focus::Explorer;
+                        self.explorer.start_new_file();
+                        return;
+                    }
+                    if contains_point(self.explorer.geometry.new_folder_btn_rect, col, row) {
+                        self.focus = Focus::Explorer;
+                        self.explorer.start_new_folder();
+                        return;
+                    }
+                    if contains_point(self.explorer.geometry.list_area, col, row) {
+                        self.focus = Focus::Explorer;
+                        let rel_row = (row - self.explorer.geometry.list_area.y) as usize;
+                        let idx = self.explorer.scroll + rel_row;
+                        if idx < self.explorer.entries.len() {
+                            self.explorer.selected = idx;
+                            if let Some(path) = self.explorer.activate_selected() {
+                                self.open_file(&path, None);
+                            }
+                        }
+                        return;
+                    }
                 }
 
                 // 3. Bottom Dock (Terminal with +New / Alias / Kill / Session list, or Problems).
@@ -1638,6 +1954,10 @@ impl App {
                     for &(rect, action) in &self.editor.geometry.welcome_actions.clone() {
                         if contains_point(rect, col, row) {
                             match action {
+                                WelcomeAction::OpenFolder => {
+                                    self.dispatch(Action::OpenFolderDialog)
+                                }
+                                WelcomeAction::OpenFile => self.dispatch(Action::OpenFileDialog),
                                 WelcomeAction::QuickOpen => self.dispatch(Action::OpenQuickOpen),
                                 WelcomeAction::CommandPalette => {
                                     self.dispatch(Action::OpenCommandPalette)
@@ -1726,18 +2046,64 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
+                if self.explorer.visible
+                    && contains_point(self.explorer.geometry.sidebar_area, col, row)
+                {
+                    self.focus = Focus::Explorer;
+                    let target_is_dir =
+                        if contains_point(self.explorer.geometry.list_area, col, row) {
+                            let rel_row = (row - self.explorer.geometry.list_area.y) as usize;
+                            let idx = self.explorer.scroll + rel_row;
+                            if idx < self.explorer.entries.len() {
+                                self.explorer.selected = idx;
+                                Some(self.explorer.entries[idx].is_dir)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    let has_clip = self.explorer.has_clipboard();
+                    self.context_menu = Some(ContextMenuState::for_explorer(
+                        col,
+                        row,
+                        target_is_dir,
+                        has_clip,
+                    ));
+                    return;
+                }
+
                 if self.bottom_panel == BottomPanelMode::Terminal
                     && contains_point(self.terminal.geometry.pty_area, col, row)
                 {
                     self.focus = Focus::Terminal;
-                    if self.terminal.has_selection() {
-                        self.copy_terminal_selection();
-                    } else {
-                        let text = self.clipboard.get_text();
-                        if !text.is_empty() {
-                            self.terminal.paste_text(&text);
+                    let has_sel = self.terminal.has_selection();
+                    self.context_menu = Some(ContextMenuState::for_terminal(col, row, has_sel));
+                    return;
+                }
+
+                if contains_point(self.editor.geometry.text_area, col, row)
+                    && self.editor.active_doc().is_some_and(|d| !d.media_preview)
+                {
+                    self.focus = Focus::Editor;
+                    self.lsp.close_popups();
+                    let has_selection = self
+                        .editor
+                        .active_doc()
+                        .is_some_and(|d| d.selection_range().is_some());
+                    if !has_selection {
+                        let (target_line, target_col) = self.screen_to_doc_pos(col, row);
+                        if let Some(doc) = self.editor.active_doc_mut() {
+                            doc.set_cursor_from_click(target_line, target_col, false);
                         }
                     }
+                    let web3_ctx = self.editor_web3_context_at_cursor();
+                    self.context_menu = Some(ContextMenuState::for_editor(
+                        col,
+                        row,
+                        has_selection,
+                        web3_ctx,
+                    ));
                 }
             }
             MouseEventKind::Down(MouseButton::Middle) => {
@@ -1852,6 +2218,341 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn execute_context_menu_action(&mut self, action: ContextMenuAction) {
+        match action {
+            ContextMenuAction::Workbench(act) => self.dispatch(act),
+            ContextMenuAction::TerminalCopy => {
+                self.copy_terminal_selection();
+            }
+            ContextMenuAction::TerminalPaste => {
+                let text = self.clipboard.get_text();
+                if !text.is_empty() {
+                    self.terminal.paste_text(&text);
+                }
+            }
+            ContextMenuAction::TerminalClearSelection => {
+                self.terminal.clear_selection();
+            }
+            ContextMenuAction::TerminalNew => self.dispatch(Action::NewTerminal),
+            ContextMenuAction::TerminalRename => self.dispatch(Action::RenameTerminal),
+            ContextMenuAction::ExplorerOpenOrToggle => {
+                if let Some(path) = self.explorer.activate_selected() {
+                    self.open_file(&path, None);
+                }
+            }
+            ContextMenuAction::ExplorerNewFile => {
+                self.focus = Focus::Explorer;
+                self.explorer.start_new_file();
+            }
+            ContextMenuAction::ExplorerNewFolder => {
+                self.focus = Focus::Explorer;
+                self.explorer.start_new_folder();
+            }
+            ContextMenuAction::ExplorerCut => {
+                if let Some(name) = self.explorer.cut_selected() {
+                    self.status.notify(
+                        format!("Cut '{name}' — Paste in target folder"),
+                        ToastKind::Info,
+                    );
+                }
+            }
+            ContextMenuAction::ExplorerCopy => {
+                if let Some(name) = self.explorer.copy_selected() {
+                    self.status.notify(
+                        format!("Copied '{name}' — Paste in target folder"),
+                        ToastKind::Info,
+                    );
+                }
+            }
+            ContextMenuAction::ExplorerPaste | ContextMenuAction::ExplorerPasteRoot => {
+                let into_root = matches!(action, ContextMenuAction::ExplorerPasteRoot);
+                let old_canon = self
+                    .explorer
+                    .clipboard
+                    .as_ref()
+                    .and_then(|c| c.path.canonicalize().ok());
+                match self.explorer.paste_clipboard(into_root) {
+                    Ok((msg, moved)) => {
+                        if let Some((old_path, new_path)) = moved {
+                            self.sync_moved_open_tabs(&old_path, old_canon.as_deref(), &new_path);
+                        }
+                        if !msg.is_empty() {
+                            self.status.notify(msg, ToastKind::Success);
+                        }
+                        self.git.refresh_workspace(&self.workspace_root);
+                    }
+                    Err(e) => self.status.notify(e.to_string(), ToastKind::Error),
+                }
+            }
+            ContextMenuAction::ExplorerDuplicate => match self.explorer.duplicate_selected() {
+                Ok(Some(msg)) => {
+                    self.status.notify(msg, ToastKind::Success);
+                    self.git.refresh_workspace(&self.workspace_root);
+                }
+                Ok(None) => {}
+                Err(e) => self.status.notify(e.to_string(), ToastKind::Error),
+            },
+            ContextMenuAction::ExplorerRename => {
+                self.focus = Focus::Explorer;
+                self.explorer.start_rename();
+            }
+            ContextMenuAction::ExplorerDelete => {
+                self.focus = Focus::Explorer;
+                self.explorer.start_delete();
+            }
+            ContextMenuAction::ExplorerCopyPath => {
+                if let Some(entry) = self.explorer.selected_entry() {
+                    let text = entry.path.to_string_lossy().into_owned();
+                    self.clipboard.set_text(&text);
+                    self.status.notify("Copied path ✓", ToastKind::Success);
+                }
+            }
+            ContextMenuAction::ExplorerCopyRelativePath => {
+                if let Some(entry) = self.explorer.selected_entry() {
+                    let rel = entry
+                        .path
+                        .strip_prefix(&self.workspace_root)
+                        .unwrap_or(&entry.path);
+                    let text = rel.to_string_lossy().into_owned();
+                    self.clipboard.set_text(&text);
+                    self.status
+                        .notify("Copied relative path ✓", ToastKind::Success);
+                }
+            }
+            ContextMenuAction::ExplorerRefresh => self.dispatch(Action::RefreshExplorer),
+        }
+    }
+
+    fn sync_moved_open_tabs(&mut self, old_path: &Path, old_canon: Option<&Path>, new_path: &Path) {
+        let new_title = new_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled")
+            .to_string();
+        for doc in &mut self.editor.docs {
+            let matches = doc
+                .path
+                .as_ref()
+                .is_some_and(|p| *p == old_path || old_canon.is_some_and(|oc| oc == p));
+            if matches {
+                doc.path = Some(new_path.to_path_buf());
+                doc.title = new_title.clone();
+            }
+        }
+    }
+
+    fn editor_web3_context_at_cursor(&self) -> EditorWeb3Context {
+        let Some(doc) = self.editor.active_doc() else {
+            return EditorWeb3Context::default();
+        };
+        let Some(path) = doc.path.as_deref() else {
+            return EditorWeb3Context::default();
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if !matches!(ext.as_str(), "sol" | "rs" | "ts" | "js") {
+            return EditorWeb3Context::default();
+        }
+        let line = doc.cursor.line;
+        let has_quick_fix = self.blockchain.finding_at(path, line).is_some();
+        let has_selector = self.blockchain.signature_at(path, line).is_some();
+        let can_auto_pack =
+            ext == "sol"
+                && self.blockchain.layouts.iter().any(|l| {
+                    l.optimization_hint.is_some() && l.path.file_name() == path.file_name()
+                });
+        let has_test = ext == "sol"
+            || (ext == "rs" && self.blockchain.is_web3())
+            || (matches!(ext.as_str(), "ts" | "js") && path.to_string_lossy().contains("test"));
+        EditorWeb3Context {
+            has_quick_fix,
+            can_auto_pack,
+            has_selector,
+            has_test,
+        }
+    }
+
+    fn apply_web3_quick_fix_at_cursor(&mut self) {
+        let Some((path, line)) = self
+            .editor
+            .active_doc()
+            .and_then(|d| d.path.clone().map(|p| (p, d.cursor.line)))
+        else {
+            self.status.notify(
+                "Open a .rs or .sol file to run Web3 Quick-Fix",
+                ToastKind::Info,
+            );
+            return;
+        };
+
+        // Ensure fresh findings even if user is in Standard Mode.
+        if let Some(doc) = self.editor.active_doc() {
+            let content = doc.rope.to_string();
+            let (file_findings, _, _) =
+                crate::features::blockchain::analyzer::analyze_source_full(&path, &content);
+            if let Some(finding) = file_findings.into_iter().find(|f| f.line == line)
+                && let Some(doc_mut) = self.editor.active_doc_mut()
+                && let Some(msg) = apply_web3_quick_fix(doc_mut, line, &finding.rule_id)
+            {
+                self.status.notify(msg, ToastKind::Success);
+                return;
+            }
+        }
+
+        // Fallback on Solidity files: try Auto-Pack Storage if cursor is inside an unoptimized contract.
+        if path.extension().and_then(|e| e.to_str()) == Some("sol")
+            && let Some(doc_mut) = self.editor.active_doc_mut()
+            && let Some(msg) = auto_pack_solidity_storage(doc_mut, line)
+        {
+            self.status.notify(msg, ToastKind::Success);
+            return;
+        }
+
+        self.status.notify(
+            "No automatic Web3 Quick-Fix available on this line",
+            ToastKind::Info,
+        );
+    }
+
+    fn apply_solidity_auto_pack(&mut self) {
+        let Some(doc) = self.editor.active_doc_mut() else {
+            return;
+        };
+        let line = doc.cursor.line;
+        if let Some(msg) = auto_pack_solidity_storage(doc, line) {
+            self.status.notify(msg, ToastKind::Success);
+        } else {
+            self.status.notify(
+                "Solidity storage slots are already optimally packed ✓",
+                ToastKind::Info,
+            );
+        }
+    }
+
+    fn copy_web3_selector_at_cursor(&mut self) {
+        let Some((path, line, content)) = self.editor.active_doc().and_then(|d| {
+            d.path
+                .clone()
+                .map(|p| (p, d.cursor.line, d.rope.to_string()))
+        }) else {
+            return;
+        };
+        let (_, _, sigs) =
+            crate::features::blockchain::analyzer::analyze_source_full(&path, &content);
+        if let Some(sig) = sigs.into_iter().find(|s| s.line == line) {
+            let to_copy = if sig.chain == "Solana/Anchor" {
+                format!("{} {}", sig.hex_id, sig.bytes_preview)
+            } else {
+                sig.hex_id.clone()
+            };
+            self.clipboard.set_text(&to_copy);
+            self.status.notify(
+                format!("Copied `{}` ({}) ✓", sig.hex_id, sig.canonical_signature),
+                ToastKind::Success,
+            );
+        } else {
+            self.status.notify(
+                "Place cursor on a Solidity function/error/event or Anchor ix/account",
+                ToastKind::Info,
+            );
+        }
+    }
+
+    fn run_web3_test_at_cursor(&mut self) {
+        let Some((path, line, lines)) = self.editor.active_doc().and_then(|d| {
+            let p = d.path.clone()?;
+            let all: Vec<String> = (0..d.line_count())
+                .map(|i| d.rope.line(i).to_string())
+                .collect();
+            Some((p, d.cursor.line, all))
+        }) else {
+            self.status.notify(
+                "Open a test file (.t.sol / .rs / .ts) to run Web3 test",
+                ToastKind::Info,
+            );
+            return;
+        };
+
+        let Some(target) = detect_test_at_cursor(&path, &lines, line) else {
+            self.status
+                .notify("No Web3 test detected in this file", ToastKind::Info);
+            return;
+        };
+
+        self.bottom_panel = BottomPanelMode::Terminal;
+        self.terminal.visible = true;
+        self.focus = Focus::Terminal;
+        match self.terminal.run_command_in_alias(
+            &self.workspace_root,
+            self.terminal.height.saturating_sub(2).max(6),
+            100,
+            target.runner_alias,
+            &target.command,
+        ) {
+            Ok(()) => {
+                if target.is_forge {
+                    let filter = target
+                        .command
+                        .split("--match-test ")
+                        .nth(1)
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .map(ToString::to_string);
+                    self.blockchain
+                        .trigger_forge_gas_refresh(&self.workspace_root, filter);
+                }
+                self.status
+                    .notify(format!("Running {} ▶", target.label), ToastKind::Success);
+            }
+            Err(e) => {
+                self.status.notify(
+                    format!("Could not start test terminal: {e}"),
+                    ToastKind::Error,
+                );
+            }
+        }
+    }
+
+    fn apply_browser_selection(&mut self, selection: BrowserSelection) {
+        match selection {
+            BrowserSelection::OpenFile(path) => {
+                self.open_file(&path, None);
+                self.focus = Focus::Editor;
+            }
+            BrowserSelection::OpenFolder(dir) => {
+                self.switch_workspace(dir);
+            }
+        }
+    }
+
+    fn switch_workspace(&mut self, dir: PathBuf) {
+        let canonical = dir.canonicalize().unwrap_or(dir);
+        if !canonical.is_dir() {
+            self.status
+                .notify("Selected path is not a directory", ToastKind::Error);
+            return;
+        }
+        let width = self.explorer.width;
+        self.workspace_root = canonical.clone();
+        self.explorer = ExplorerState::new(canonical.clone());
+        self.explorer.set_width(width);
+        self.explorer.visible = true;
+        self.git = GitState::refresh(&canonical);
+        self.lsp = LspManager::new();
+        self.diagnostics = DiagnosticsState::new();
+        if self.blockchain.is_web3() {
+            self.blockchain.analyze_workspace(&canonical);
+        }
+        let name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("/");
+        self.status
+            .notify(format!("Opened folder: {name} ✓"), ToastKind::Success);
     }
 
     fn copy_terminal_selection(&mut self) -> bool {
@@ -1974,6 +2675,24 @@ impl App {
                             .notify(format!("Export failed: {e}"), ToastKind::Error);
                     }
                 }
+            }
+            Action::Web3QuickFix => self.apply_web3_quick_fix_at_cursor(),
+            Action::Web3AutoPackStorage => self.apply_solidity_auto_pack(),
+            Action::Web3CopySelector => self.copy_web3_selector_at_cursor(),
+            Action::RunWeb3Test => self.run_web3_test_at_cursor(),
+            Action::OpenFileDialog => {
+                self.quick_open.close();
+                self.extensions.close();
+                self.blockchain.close_modal();
+                self.git.close_diff_modal();
+                self.palette.open_file_dialog(&self.workspace_root);
+            }
+            Action::OpenFolderDialog => {
+                self.quick_open.close();
+                self.extensions.close();
+                self.blockchain.close_modal();
+                self.git.close_diff_modal();
+                self.palette.open_folder_dialog(&self.workspace_root);
             }
             Action::OpenQuickOpen => {
                 self.palette.close();
@@ -4175,5 +4894,442 @@ mod tests {
             .expect("svg back to preview render");
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn right_click_context_menu_preserves_selection_copies_pastes_and_works_in_terminal() {
+        let mut app = App::new(
+            PathBuf::from("."),
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Ascii),
+            Some(false),
+        );
+        app.explorer.visible = false;
+        app.editor.new_untitled();
+        if let Some(doc) = app.editor.active_doc_mut() {
+            doc.insert_str("hello world\nsecond line");
+            doc.cursor = crate::features::editor::buffer::Position::new(0, 0);
+            doc.anchor = None;
+        }
+
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("initial render");
+
+        // 1. Select "hello" using mouse drag (columns 0..5 on line 0).
+        let text_area = app.editor.geometry.text_area;
+        let code_x = text_area.x + app.editor.geometry.gutter_width;
+        let line0_y = text_area.y;
+
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: code_x,
+            row: line0_y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: code_x + 5,
+            row: line0_y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: code_x + 5,
+            row: line0_y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(
+            app.editor.active_doc().and_then(|d| d.selected_text()),
+            Some("hello".to_string())
+        );
+
+        // 2. Right-click inside the editor -> opens context menu without clearing selection!
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: code_x + 2,
+            row: line0_y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.context_menu.is_some());
+        assert_eq!(
+            app.editor.active_doc().and_then(|d| d.selected_text()),
+            Some("hello".to_string())
+        );
+        terminal
+            .draw(|f| app.render(f))
+            .expect("context menu render");
+
+        // 3. Left-click "Copy" (row 1 inside menu inner_rect) -> copies "hello" and closes menu.
+        let inner = app.context_menu.as_ref().expect("menu open").inner_rect;
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner.x + 2,
+            row: inner.y + 1,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.context_menu.is_none());
+        assert_eq!(app.clipboard.get_text(), "hello");
+
+        // 4. Right-click without selection on line 1, move down to Paste (index 2) and press Enter.
+        if let Some(doc) = app.editor.active_doc_mut() {
+            doc.anchor = None;
+        }
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: code_x,
+            row: line0_y + 1,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.context_menu.is_some());
+        terminal.draw(|f| app.render(f)).expect("menu paste render");
+        // Without selection, index 0 is Cut Line -> Down -> Copy Line (1) -> Down -> Paste (2).
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.context_menu.is_none());
+        assert_eq!(
+            app.editor.active_doc().map(|d| d.rope.line(1).to_string()),
+            Some("hellosecond line".to_string())
+        );
+
+        // 5. Esc dismisses context menu cleanly.
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: code_x,
+            row: line0_y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.context_menu.is_some());
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(app.context_menu.is_none());
+    }
+
+    #[test]
+    fn explorer_right_click_context_menu_renames_file_and_updates_open_tab() {
+        use std::fs;
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("nimodo_explorer_ctx_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let old_file = tmp_dir.join("alpha.rs");
+        fs::write(&old_file, "fn main() {}\n").expect("write");
+
+        let mut app = App::new(
+            tmp_dir.clone(),
+            Some(old_file.clone()),
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Ascii),
+            Some(false),
+        );
+        app.config.lint_on_save = false;
+        app.config.git_blame = false;
+        app.explorer.visible = true;
+
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("initial render");
+
+        let list_area = app.explorer.geometry.list_area;
+        assert!(!app.explorer.entries.is_empty());
+
+        // Right-click on the first Explorer row (`alpha.rs`).
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: list_area.x + 2,
+            row: list_area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.context_menu.is_some());
+        assert_eq!(app.focus, Focus::Explorer);
+        terminal.draw(|f| app.render(f)).expect("menu render");
+
+        // Click "Copy" (row index 5 in `for_explorer`) then right-click & click "Paste" (row index 6).
+        let inner = app.context_menu.as_ref().expect("menu").inner_rect;
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner.x + 2,
+            row: inner.y + 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.explorer.has_clipboard());
+
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: list_area.x + 2,
+            row: list_area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| app.render(f)).expect("menu paste render");
+        let inner = app.context_menu.as_ref().expect("menu").inner_rect;
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner.x + 2,
+            row: inner.y + 6,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(tmp_dir.join("alpha copy.rs").exists());
+
+        // Right-click on `alpha.rs` (sorted row 1 after `alpha copy.rs`) and click "Rename" (row index 9).
+        let alpha_row = app
+            .explorer
+            .entries
+            .iter()
+            .position(|e| e.name == "alpha.rs")
+            .expect("alpha row") as u16;
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: list_area.x + 2,
+            row: list_area.y + alpha_row,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal
+            .draw(|f| app.render(f))
+            .expect("menu rename render");
+        let inner = app.context_menu.as_ref().expect("menu").inner_rect;
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner.x + 2,
+            row: inner.y + 9,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.context_menu.is_none());
+        assert!(matches!(
+            app.explorer.prompt.as_ref().map(|p| &p.kind),
+            Some(ExplorerPromptKind::Rename(_))
+        ));
+
+        // Edit prompt input to `beta.rs` and press Enter.
+        if let Some(prompt) = &mut app.explorer.prompt {
+            prompt.input = "beta.rs".to_string();
+        }
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+
+        let new_file = tmp_dir.join("beta.rs");
+        assert!(!old_file.exists());
+        assert!(new_file.exists());
+        assert_eq!(
+            app.editor.active_doc().map(|d| d.title.as_str()),
+            Some("beta.rs")
+        );
+
+        // Cut `beta.rs` and paste it into a new `nested` subfolder -> moves file & updates open tab!
+        let nested = tmp_dir.join("nested");
+        fs::create_dir_all(&nested).expect("nested");
+        app.explorer.refresh();
+        let beta_idx = app
+            .explorer
+            .entries
+            .iter()
+            .position(|e| e.name == "beta.rs")
+            .expect("beta idx");
+        app.explorer.selected = beta_idx;
+        app.execute_context_menu_action(ContextMenuAction::ExplorerCut);
+
+        let nested_idx = app
+            .explorer
+            .entries
+            .iter()
+            .position(|e| e.name == "nested")
+            .expect("nested idx");
+        app.explorer.selected = nested_idx;
+        app.execute_context_menu_action(ContextMenuAction::ExplorerPaste);
+
+        assert!(!new_file.exists());
+        assert!(nested.join("beta.rs").exists());
+        assert_eq!(
+            app.editor.active_doc().and_then(|d| d.path.clone()),
+            Some(nested.join("beta.rs"))
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn web3_inspector_4_tabs_ix_pda_map_quick_fix_and_selector_copy_work() {
+        use std::fs;
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("nimodo_web3_supercharge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(tmp_dir.join("programs/demo/src")).expect("mkdir");
+
+        let sol_path = tmp_dir.join("Vault.sol");
+        fs::write(
+            &sol_path,
+            "pragma solidity ^0.8.20;\ncontract Vault {\n    bool public paused;\n    uint256 public total;\n    address public owner;\n    function transfer(address to, uint256 amt) external { require(tx.origin == owner); }\n}\n",
+        )
+        .expect("write sol");
+
+        let rs_path = tmp_dir.join("programs/demo/src/lib.rs");
+        fs::write(
+            &rs_path,
+            "use anchor_lang::prelude::*;\n#[derive(Accounts)]\npub struct Init<'info> {\n    #[account(init, payer = authority, space = 8 + 8, seeds = [b\"v\"], bump)]\n    pub vault: Account<'info, VaultState>,\n    pub authority: Signer<'info>,\n}\n#[account]\npub struct VaultState { pub total: u64 }\n#[program]\npub mod demo {\n    use super::*;\n    pub fn initialize(ctx: Context<Init>) -> Result<()> { Ok(()) }\n}\n",
+        )
+        .expect("write rs");
+
+        let mut app = App::new(
+            tmp_dir.clone(),
+            Some(sol_path.clone()),
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Ascii),
+            Some(true),
+        );
+        app.config.lint_on_save = false;
+        app.config.git_blame = false;
+        app.blockchain.open_modal(&tmp_dir);
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).expect("backend");
+
+        // Render all 4 Blockchain Inspector tabs cleanly without panic.
+        for tab in [
+            BlockchainTab::Findings,
+            BlockchainTab::IxPdaMap,
+            BlockchainTab::SelectorsLayouts,
+            BlockchainTab::Converter,
+        ] {
+            app.blockchain.tab = tab;
+            if tab == BlockchainTab::Converter {
+                app.blockchain.converter_input = "1.5 sol".to_string();
+            }
+            terminal.draw(|f| app.render(f)).expect("render web3 tab");
+        }
+        assert_eq!(app.blockchain.instructions.len(), 1);
+        assert_eq!(app.blockchain.instructions[0].name, "initialize");
+        assert_eq!(app.blockchain.instructions[0].status, "PASS");
+        assert_eq!(app.blockchain.instructions[0].pda_count, 1);
+
+        // Close modal, copy ERC-20 `transfer(address,uint256)` selector `0xa9059cbb` on line 5.
+        app.blockchain.close_modal();
+        if let Some(doc) = app.editor.active_doc_mut() {
+            doc.cursor.line = 5;
+        }
+        app.dispatch(Action::Web3CopySelector);
+        assert_eq!(app.clipboard.get_text(), "0xa9059cbb");
+
+        // Run `Alt+Enter` Web3 Quick-Fix on line 5 (`tx.origin` -> `msg.sender`).
+        app.dispatch(Action::Web3QuickFix);
+        assert!(
+            app.editor
+                .active_doc()
+                .map(|d| d.rope.line(5).to_string())
+                .unwrap_or_default()
+                .contains("msg.sender")
+        );
+
+        // Auto-Pack Solidity Storage slots on line 2 (`uint256`, `address`, `bool` -> 2 slots).
+        if let Some(doc) = app.editor.active_doc_mut() {
+            doc.cursor.line = 2;
+        }
+        app.dispatch(Action::Web3AutoPackStorage);
+        assert!(
+            app.editor
+                .active_doc()
+                .map(|d| d.rope.line(2).to_string())
+                .unwrap_or_default()
+                .contains("uint256")
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn open_folder_and_open_file_dialogs_switch_workspace_and_open_file() {
+        use std::fs;
+
+        let base =
+            std::env::temp_dir().join(format!("nimodo_open_folder_test_{}", std::process::id()));
+        let ws_a = base.join("ws_a");
+        let ws_b = base.join("ws_b");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&ws_a).expect("ws_a");
+        fs::create_dir_all(&ws_b).expect("ws_b");
+        let file_b = ws_b.join("hello.txt");
+        fs::write(&file_b, "from workspace b\n").expect("write");
+
+        let mut app = App::new(
+            ws_a.clone(),
+            None,
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Ascii),
+            Some(false),
+        );
+        app.config.lint_on_save = false;
+        app.config.git_blame = false;
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("welcome render");
+
+        // Click `[ Open Dir ]` button in Explorer toolbar -> opens OpenFolder modal.
+        let btn = app.explorer.geometry.open_folder_btn_rect;
+        assert!(btn.width > 0);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: btn.x + 1,
+            row: btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.palette.open, Some(OverlayKind::OpenFolder));
+        terminal
+            .draw(|f| app.render(f))
+            .expect("open folder render");
+
+        // Go up to parent (`base`), enter `ws_b`, and confirm opening `ws_b`.
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Backspace,
+            KeyModifiers::NONE,
+        )));
+        let ws_b_idx = app
+            .palette
+            .browser_entries
+            .iter()
+            .position(|e| e.label == "ws_b/")
+            .expect("ws_b listed");
+        app.palette.selected = ws_b_idx;
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(app.palette.open, None);
+        assert_eq!(
+            app.workspace_root.canonicalize().ok(),
+            ws_b.canonicalize().ok()
+        );
+
+        // Open File dialog (`Ctrl+O`) and open `hello.txt`.
+        app.dispatch(Action::OpenFileDialog);
+        assert_eq!(app.palette.open, Some(OverlayKind::OpenFile));
+        terminal.draw(|f| app.render(f)).expect("open file render");
+        let file_idx = app
+            .palette
+            .browser_entries
+            .iter()
+            .position(|e| e.label == "hello.txt")
+            .expect("hello.txt listed");
+        app.palette.selected = file_idx;
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(app.palette.open, None);
+        assert_eq!(
+            app.editor.active_doc().map(|d| d.title.as_str()),
+            Some("hello.txt")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

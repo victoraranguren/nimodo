@@ -1,6 +1,7 @@
 pub mod view;
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use ratatui::layout::Rect;
 
@@ -88,10 +89,33 @@ pub struct FilteredCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserEntryKind {
+    ConfirmCurrentFolder,
+    ParentDir,
+    Directory,
+    File,
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserEntry {
+    pub kind: BrowserEntryKind,
+    pub label: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserSelection {
+    OpenFile(PathBuf),
+    OpenFolder(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKind {
     CommandPalette,
     ThemePicker,
     IconThemePicker,
+    OpenFile,
+    OpenFolder,
     GoToLine,
     ShortcutsHelp,
     QuitConfirm,
@@ -115,6 +139,9 @@ pub struct CommandPaletteState {
     pub active_icon_theme_name: String,
     pub modal_area: Rect,
     pub list_area: Rect,
+    pub browser_dir: PathBuf,
+    pub browser_entries: Vec<BrowserEntry>,
+    pub browser_confirm_btn_rect: Rect,
     pub unsaved_files: Vec<String>,
 }
 
@@ -127,6 +154,18 @@ impl Default for CommandPaletteState {
 impl CommandPaletteState {
     pub fn new() -> Self {
         let mut base_commands = vec![
+            cmd(
+                "File",
+                "Open Folder (Switch Workspace)...",
+                "Ctrl+Shift+O",
+                Action::OpenFolderDialog,
+            ),
+            cmd(
+                "File",
+                "Open File from Disk...",
+                "Ctrl+O",
+                Action::OpenFileDialog,
+            ),
             cmd("File", "Quick Open File", "Ctrl+P", Action::OpenQuickOpen),
             cmd("File", "New Untitled File", "Ctrl+N", Action::NewFile),
             cmd("File", "Save Current File", "Ctrl+S", Action::Save),
@@ -372,6 +411,30 @@ impl CommandPaletteState {
             ),
             cmd("Theme", "Cycle Color Theme", "", Action::NextTheme),
             cmd(
+                "Web3",
+                "Apply Web3 Security Quick-Fix at Cursor",
+                "Alt+Enter",
+                Action::Web3QuickFix,
+            ),
+            cmd(
+                "Web3",
+                "Auto-Pack Solidity Storage Slots",
+                "",
+                Action::Web3AutoPackStorage,
+            ),
+            cmd(
+                "Web3",
+                "Copy EVM 4B Selector / Anchor 8B Discriminator",
+                "",
+                Action::Web3CopySelector,
+            ),
+            cmd(
+                "Web3",
+                "Run Web3 Test at Cursor (Forge / Anchor)",
+                "F7",
+                Action::RunWeb3Test,
+            ),
+            cmd(
                 "Help",
                 "Keyboard Shortcuts Reference",
                 "F2",
@@ -416,6 +479,9 @@ impl CommandPaletteState {
             active_icon_theme_name: "Built-in nimodo Icons".to_string(),
             modal_area: Rect::default(),
             list_area: Rect::default(),
+            browser_dir: PathBuf::from("."),
+            browser_entries: Vec::new(),
+            browser_confirm_btn_rect: Rect::default(),
             unsaved_files: Vec::new(),
         };
         state.refresh();
@@ -561,6 +627,158 @@ impl CommandPaletteState {
         self.selected = 0;
     }
 
+    pub fn open_file_dialog(&mut self, start_dir: &Path) {
+        self.open = Some(OverlayKind::OpenFile);
+        self.browser_dir = start_dir
+            .canonicalize()
+            .unwrap_or_else(|_| start_dir.to_path_buf());
+        self.query.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.refresh_browser();
+    }
+
+    pub fn open_folder_dialog(&mut self, start_dir: &Path) {
+        self.open = Some(OverlayKind::OpenFolder);
+        self.browser_dir = start_dir
+            .canonicalize()
+            .unwrap_or_else(|_| start_dir.to_path_buf());
+        self.query.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.refresh_browser();
+    }
+
+    pub fn browser_go_parent(&mut self) {
+        if let Some(parent) = self.browser_dir.parent() {
+            self.browser_dir = parent.to_path_buf();
+            self.query.clear();
+            self.refresh_browser();
+        }
+    }
+
+    pub fn refresh_browser(&mut self) {
+        self.browser_entries.clear();
+        self.selected = 0;
+        self.scroll = 0;
+
+        let is_folder_mode = self.open == Some(OverlayKind::OpenFolder);
+        let (browse_dir, filter) = resolve_browser_dir_and_filter(&self.browser_dir, &self.query);
+
+        if is_folder_mode && filter.is_empty() {
+            let folder_name = browse_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("/");
+            self.browser_entries.push(BrowserEntry {
+                kind: BrowserEntryKind::ConfirmCurrentFolder,
+                label: format!("Open Current Folder ({folder_name})"),
+                path: browse_dir.clone(),
+            });
+        }
+
+        if let Some(parent) = browse_dir.parent()
+            && filter.is_empty()
+        {
+            self.browser_entries.push(BrowserEntry {
+                kind: BrowserEntryKind::ParentDir,
+                label: "..  (Parent Directory)".to_string(),
+                path: parent.to_path_buf(),
+            });
+        }
+
+        let Ok(read_dir) = fs::read_dir(&browse_dir) else {
+            return;
+        };
+
+        let filter_lower = filter.to_lowercase();
+        let mut items: Vec<(bool, String, PathBuf)> = read_dir
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if is_folder_mode && !is_dir {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !filter_lower.is_empty() && !name.to_lowercase().contains(&filter_lower) {
+                    return None;
+                }
+                Some((is_dir, name, path))
+            })
+            .collect();
+
+        items.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+        });
+
+        for (is_dir, name, path) in items {
+            self.browser_entries.push(BrowserEntry {
+                kind: if is_dir {
+                    BrowserEntryKind::Directory
+                } else {
+                    BrowserEntryKind::File
+                },
+                label: if is_dir { format!("{name}/") } else { name },
+                path,
+            });
+        }
+    }
+
+    pub fn browser_confirm_current_folder(&mut self) -> Option<BrowserSelection> {
+        let (browse_dir, _) = resolve_browser_dir_and_filter(&self.browser_dir, &self.query);
+        let dir = if browse_dir.is_dir() {
+            browse_dir
+        } else {
+            self.browser_dir.clone()
+        };
+        self.close();
+        Some(BrowserSelection::OpenFolder(dir))
+    }
+
+    pub fn browser_activate_selected(&mut self) -> Option<BrowserSelection> {
+        let is_folder_mode = self.open == Some(OverlayKind::OpenFolder);
+
+        // Support typing or pasting a direct path like `~/Dev/project` or `/etc/hosts`.
+        let q = self.query.trim();
+        if !q.is_empty() && (q.starts_with('/') || q.starts_with('~')) {
+            let expanded = expand_tilde(q);
+            if expanded.is_file() && !is_folder_mode {
+                self.close();
+                return Some(BrowserSelection::OpenFile(expanded));
+            }
+            if expanded.is_dir() && self.browser_entries.is_empty() {
+                if is_folder_mode {
+                    self.close();
+                    return Some(BrowserSelection::OpenFolder(expanded));
+                }
+                self.browser_dir = expanded;
+                self.query.clear();
+                self.refresh_browser();
+                return None;
+            }
+        }
+
+        let entry = self.browser_entries.get(self.selected)?.clone();
+        match entry.kind {
+            BrowserEntryKind::ConfirmCurrentFolder => {
+                self.close();
+                Some(BrowserSelection::OpenFolder(entry.path))
+            }
+            BrowserEntryKind::ParentDir | BrowserEntryKind::Directory => {
+                self.browser_dir = entry.path;
+                self.query.clear();
+                self.refresh_browser();
+                None
+            }
+            BrowserEntryKind::File => {
+                self.close();
+                Some(BrowserSelection::OpenFile(entry.path))
+            }
+        }
+    }
+
     pub fn open_shortcuts_help(&mut self) {
         self.open = Some(OverlayKind::ShortcutsHelp);
         self.scroll = 0;
@@ -622,6 +840,11 @@ impl CommandPaletteState {
                     self.selected += 1;
                 }
             }
+            Some(OverlayKind::OpenFile | OverlayKind::OpenFolder) => {
+                if self.selected + 1 < self.browser_entries.len() {
+                    self.selected += 1;
+                }
+            }
             _ => {
                 if self.selected + 1 < self.filtered.len() {
                     self.selected += 1;
@@ -638,6 +861,44 @@ impl CommandPaletteState {
         self.close();
         action
     }
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    if raw == "~"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(raw)
+}
+
+fn resolve_browser_dir_and_filter(current_dir: &Path, query: &str) -> (PathBuf, String) {
+    let q = query.trim();
+    if q.is_empty() {
+        return (current_dir.to_path_buf(), String::new());
+    }
+    if q.starts_with('/') || q.starts_with('~') {
+        let expanded = expand_tilde(q);
+        if expanded.is_dir() && (q.ends_with('/') || q == "~") {
+            return (expanded, String::new());
+        }
+        if let Some(parent) = expanded.parent()
+            && parent.is_dir()
+        {
+            let filter = expanded
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            return (parent.to_path_buf(), filter);
+        }
+    }
+    (current_dir.to_path_buf(), q.to_string())
 }
 
 fn cmd(category: &str, label: &str, shortcut: &str, action: Action) -> PaletteCommand {

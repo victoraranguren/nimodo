@@ -200,16 +200,24 @@ pub fn render_explorer(
         .direction(Direction::Vertical)
         .constraints(if has_prompt {
             vec![
+                Constraint::Length(1),
                 Constraint::Min(1),
                 Constraint::Length(3),
                 Constraint::Length(1),
             ]
         } else {
-            vec![Constraint::Min(1), Constraint::Length(1)]
+            vec![
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ]
         })
         .split(inner);
 
-    let list_area = chunks[0];
+    // Top clickable VS Code-style Explorer toolbar: `[Open Dir] [File] [+F] [+D]`
+    render_explorer_toolbar(frame, chunks[0], explorer, theme);
+
+    let list_area = chunks[1];
     explorer.geometry.list_area = list_area;
     let visible_height = list_area.height as usize;
     explorer.ensure_selected_visible(visible_height);
@@ -319,7 +327,7 @@ pub fn render_explorer(
 
     let mut prompt_cursor = None;
     if let Some(prompt) = &explorer.prompt {
-        let prompt_area = chunks[1];
+        let prompt_area = chunks[2];
         let (title, body_hint) = match &prompt.kind {
             ExplorerPromptKind::NewFile(_) => (" New File ", None),
             ExplorerPromptKind::NewFolder(_) => (" New Folder ", None),
@@ -374,6 +382,65 @@ pub fn render_explorer(
     );
 
     prompt_cursor
+}
+
+fn render_explorer_toolbar(
+    frame: &mut Frame,
+    area: Rect,
+    explorer: &mut ExplorerState,
+    theme: &Theme,
+) {
+    explorer.geometry.open_folder_btn_rect = Rect::default();
+    explorer.geometry.open_file_btn_rect = Rect::default();
+    explorer.geometry.new_file_btn_rect = Rect::default();
+    explorer.geometry.new_folder_btn_rect = Rect::default();
+
+    if area.width < 12 || area.height == 0 {
+        return;
+    }
+
+    let mut x = area.x + 1;
+    let max_x = area.x + area.width;
+    let mut spans = vec![Span::styled(" ", Style::default().bg(theme.bg_sidebar))];
+
+    let buttons: [(&str, ratatui::style::Color, u8); 4] = [
+        ("Open Dir", theme.accent, 0),
+        ("File", theme.accent_secondary, 1),
+        ("+F", theme.git_added, 2),
+        ("+D", theme.git_modified, 3),
+    ];
+
+    for (label, color, kind) in buttons {
+        let pill = format!(" {label} ");
+        let w = pill.chars().count() as u16;
+        if x + w > max_x {
+            break;
+        }
+        let rect = Rect::new(x, area.y, w, 1);
+        match kind {
+            0 => explorer.geometry.open_folder_btn_rect = rect,
+            1 => explorer.geometry.open_file_btn_rect = rect,
+            2 => explorer.geometry.new_file_btn_rect = rect,
+            _ => explorer.geometry.new_folder_btn_rect = rect,
+        }
+        spans.push(Span::styled(
+            pill,
+            Style::default()
+                .fg(color)
+                .bg(theme.bg_cursor_line)
+                .add_modifier(Modifier::BOLD),
+        ));
+        x += w;
+        if x < max_x {
+            spans.push(Span::styled(" ", Style::default().bg(theme.bg_sidebar)));
+            x += 1;
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg_sidebar)),
+        area,
+    );
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

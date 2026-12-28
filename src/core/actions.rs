@@ -44,6 +44,8 @@ pub enum Action {
 
     // File & tabs
     NewFile,
+    OpenFileDialog,
+    OpenFolderDialog,
     Save,
     SaveAll,
     CloseTab,
@@ -76,6 +78,10 @@ pub enum Action {
     ToggleBlockchainMode,
     OpenBlockchainPanel,
     ExportAuditReport,
+    Web3QuickFix,
+    Web3AutoPackStorage,
+    Web3CopySelector,
+    RunWeb3Test,
     OpenQuickOpen,
     OpenGlobalSearch,
     OpenCommandPalette,

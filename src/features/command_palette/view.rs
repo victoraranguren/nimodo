@@ -6,7 +6,9 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::core::keymap::SHORTCUT_REFERENCE;
 use crate::core::theme::Theme;
-use crate::features::command_palette::{CommandPaletteState, OverlayKind, ThemePickerChoice};
+use crate::features::command_palette::{
+    BrowserEntryKind, CommandPaletteState, OverlayKind, ThemePickerChoice,
+};
 use crate::shared::rect_ext::{centered_rect, top_centered_rect};
 
 pub fn render_overlay(
@@ -19,6 +21,9 @@ pub fn render_overlay(
         OverlayKind::CommandPalette => render_palette(frame, area, state, theme),
         OverlayKind::ThemePicker => render_theme_picker(frame, area, state, theme),
         OverlayKind::IconThemePicker => render_icon_theme_picker(frame, area, state, theme),
+        OverlayKind::OpenFile | OverlayKind::OpenFolder => {
+            render_file_browser(frame, area, state, theme)
+        }
         OverlayKind::GoToLine => render_goto_line(frame, area, state, theme),
         OverlayKind::ShortcutsHelp => {
             render_shortcuts_help(frame, area, state, theme);
@@ -29,6 +34,201 @@ pub fn render_overlay(
             None
         }
     }
+}
+
+fn render_file_browser(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut CommandPaletteState,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    let is_folder = state.open == Some(OverlayKind::OpenFolder);
+    let modal = centered_rect(76, 76, area);
+    state.modal_area = modal;
+    state.browser_confirm_btn_rect = Rect::default();
+    frame.render_widget(Clear, modal);
+
+    let title = if is_folder {
+        " Open Folder (Switch Workspace) · Enter to browse · Ctrl+Enter to open "
+    } else {
+        " Open File from Disk · Enter to open file/folder · Backspace to go up "
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border_focused))
+        .style(Style::default().bg(theme.bg_modal));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Current path banner
+            Constraint::Length(2), // Filter / direct path input
+            Constraint::Min(3),    // Directory entries
+            Constraint::Length(1), // Footer with clickable Confirm Folder button
+        ])
+        .split(inner);
+
+    let dir_display = state.browser_dir.display().to_string();
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " Dir: ",
+                Style::default()
+                    .fg(theme.accent_secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(dir_display, Style::default().fg(theme.fg)),
+        ]))
+        .style(Style::default().bg(theme.bg_sidebar)),
+        chunks[0],
+    );
+
+    let input_block = Block::default()
+        .borders(Borders::BOTTOM)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg_modal));
+    let input_inner = input_block.inner(chunks[1]);
+    frame.render_widget(input_block, chunks[1]);
+
+    let prompt = " Path / Filter: ";
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                prompt,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(state.query.clone(), Style::default().fg(theme.fg)),
+        ])),
+        input_inner,
+    );
+
+    let list_area = chunks[2];
+    state.list_area = list_area;
+    let visible = list_area.height as usize;
+    if visible > 0 {
+        if state.selected < state.scroll {
+            state.scroll = state.selected;
+        } else if state.selected >= state.scroll + visible {
+            state.scroll = state.selected + 1 - visible;
+        }
+    }
+
+    let mut lines = Vec::with_capacity(visible);
+    if state.browser_entries.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No matching entries in this directory.",
+            Style::default().fg(theme.fg_dim),
+        )));
+    } else {
+        for row in 0..visible {
+            let idx = state.scroll + row;
+            let Some(entry) = state.browser_entries.get(idx) else {
+                break;
+            };
+            let is_sel = idx == state.selected;
+            let bg = if is_sel {
+                theme.bg_modal_selected
+            } else {
+                theme.bg_modal
+            };
+            let (badge, color) = match entry.kind {
+                BrowserEntryKind::ConfirmCurrentFolder => (" ✓ ", theme.git_added),
+                BrowserEntryKind::ParentDir => (" ↰ ", theme.accent_secondary),
+                BrowserEntryKind::Directory => (" ▸ ", theme.accent),
+                BrowserEntryKind::File => (" · ", theme.fg),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if is_sel { "▎" } else { " " },
+                    Style::default().fg(theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    badge,
+                    Style::default()
+                        .fg(color)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    entry.label.clone(),
+                    Style::default()
+                        .fg(if entry.kind == BrowserEntryKind::ConfirmCurrentFolder {
+                            theme.git_added
+                        } else {
+                            theme.fg
+                        })
+                        .bg(bg)
+                        .add_modifier(
+                            if is_sel || entry.kind == BrowserEntryKind::ConfirmCurrentFolder {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            },
+                        ),
+                ),
+            ]));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.bg_modal)),
+        list_area,
+    );
+
+    let footer_area = chunks[3];
+    if is_folder {
+        let btn = " [ ✓ Open This Folder ] ";
+        let btn_w = btn.chars().count() as u16;
+        state.browser_confirm_btn_rect = Rect::new(
+            footer_area.x + 1,
+            footer_area.y,
+            btn_w.min(footer_area.width),
+            1,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    btn,
+                    Style::default()
+                        .fg(theme.fg_status_accent)
+                        .bg(theme.git_added)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  [Enter] Enter Folder  [Backspace] Parent  [Esc] Cancel",
+                    Style::default().fg(theme.fg_dim),
+                ),
+            ]))
+            .style(Style::default().bg(theme.bg_sidebar)),
+            footer_area,
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![Span::styled(
+                " [Enter/Click] Open File or Enter Folder  [Backspace] Parent  [Type ~/path] Jump  [Esc] Cancel",
+                Style::default().fg(theme.fg_dim),
+            )]))
+            .style(Style::default().bg(theme.bg_sidebar)),
+            footer_area,
+        );
+    }
+
+    let cx = input_inner.x + (prompt.chars().count() + state.query.chars().count()) as u16;
+    Some((
+        cx.min(input_inner.x + input_inner.width.saturating_sub(1)),
+        input_inner.y,
+    ))
 }
 
 fn render_icon_theme_picker(

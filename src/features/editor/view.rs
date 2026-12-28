@@ -18,7 +18,7 @@ use crate::features::media_viewer::MediaViewerState;
 use crate::features::media_viewer::view::render_media_viewer;
 use crate::shared::icon_theme::VsCodeIconTheme;
 use crate::shared::icons::{
-    IconMode, IconTint, activity_palette_icon, activity_terminal_icon, default_file_icon,
+    IconMode, IconTint, activity_palette_icon, activity_terminal_icon, default_file_icon, dir_icon,
     file_icon, search_icon,
 };
 
@@ -996,6 +996,24 @@ fn render_welcome(
     let subtitle = "VS Code workflow in your terminal  •  Zero Vim modes  •  Rust TUI";
     let actions = [
         (
+            WelcomeAction::OpenFolder,
+            dir_icon(true, icon_mode),
+            "Open Folder (Switch Workspace)...",
+            "Ctrl+Shift+O",
+        ),
+        (
+            WelcomeAction::OpenFile,
+            default_file_icon(icon_mode),
+            "Open File from Disk...",
+            "Ctrl+O",
+        ),
+        (
+            WelcomeAction::NewFile,
+            default_file_icon(icon_mode),
+            "New Untitled File",
+            "Ctrl+N",
+        ),
+        (
             WelcomeAction::QuickOpen,
             search_icon(icon_mode),
             "Quick Open File (Fuzzy + Preview)",
@@ -1012,12 +1030,6 @@ fn render_welcome(
             search_icon(icon_mode),
             "Search Across Project",
             "Ctrl+Shift+F",
-        ),
-        (
-            WelcomeAction::NewFile,
-            default_file_icon(icon_mode),
-            "New Untitled File",
-            "Ctrl+N",
         ),
         (
             WelcomeAction::ToggleTerminal,

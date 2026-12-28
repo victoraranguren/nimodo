@@ -93,7 +93,17 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         keys: "Ctrl+Shift+B",
-        label: "Blockchain Security & Rent/Gas Inspector",
+        label: "Blockchain Security, IX/PDA Map & Calc",
+        category: "Web3",
+    },
+    ShortcutEntry {
+        keys: "Alt+Enter",
+        label: "Web3 Security Quick-Fix / Auto-Pack",
+        category: "Web3",
+    },
+    ShortcutEntry {
+        keys: "F7",
+        label: "Run Web3 Test at Cursor (Forge/Anchor)",
         category: "Web3",
     },
     ShortcutEntry {
@@ -120,6 +130,11 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
         keys: "Alt+Backspace",
         label: "Jump Back to Previous Location",
         category: "LSP",
+    },
+    ShortcutEntry {
+        keys: "Ctrl+O / Ctrl+Shift+O",
+        label: "Open File... / Open Folder (Workspace)",
+        category: "File",
     },
     ShortcutEntry {
         keys: "Ctrl+S",
@@ -232,6 +247,7 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
         KeyCode::F(4) if alt => return Some(Action::Quit),
         KeyCode::F(5) => return Some(Action::RefreshExplorer),
         KeyCode::F(6) => return Some(Action::RunLinter),
+        KeyCode::F(7) => return Some(Action::RunWeb3Test),
         KeyCode::F(12) => return Some(Action::GoToDefinition),
         KeyCode::Null => return Some(Action::TriggerCompletion),
         _ => {}
@@ -248,6 +264,7 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('m') | KeyCode::Char('M') => return Some(Action::ToggleProblems),
             KeyCode::Char('b') | KeyCode::Char('B') => return Some(Action::OpenBlockchainPanel),
             KeyCode::Char('s') | KeyCode::Char('S') => return Some(Action::SaveAll),
+            KeyCode::Char('o') | KeyCode::Char('O') => return Some(Action::OpenFolderDialog),
             KeyCode::Char('z') | KeyCode::Char('Z') => return Some(Action::Redo),
             KeyCode::Char('k') | KeyCode::Char('K') => return Some(Action::DeleteLine),
             KeyCode::Tab | KeyCode::BackTab => return Some(Action::PrevTab),
@@ -273,7 +290,9 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('K') => return Some(Action::DeleteLine),
             KeyCode::Char('Z') => return Some(Action::Redo),
             KeyCode::Char('S') => return Some(Action::SaveAll),
+            KeyCode::Char('O') => return Some(Action::OpenFolderDialog),
 
+            KeyCode::Char('o') => return Some(Action::OpenFileDialog),
             KeyCode::Char('p') => return Some(Action::OpenQuickOpen),
             KeyCode::Char('f') => return Some(Action::OpenFind),
             KeyCode::Char('h') => return Some(Action::OpenReplace),
@@ -324,6 +343,7 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Left => return Some(Action::PrevTab),
             KeyCode::Right => return Some(Action::NextTab),
             KeyCode::Backspace => return Some(Action::JumpBack),
+            KeyCode::Enter => return Some(Action::Web3QuickFix),
             KeyCode::Char('h') | KeyCode::Char('H') => return Some(Action::ShowHover),
             KeyCode::Char('z') | KeyCode::Char('Z') => return Some(Action::ToggleWordWrap),
             KeyCode::Char('b') | KeyCode::Char('B') => return Some(Action::ToggleBlockchainMode),
@@ -388,6 +408,7 @@ pub fn map_global_shortcut(event: KeyEvent) -> Option<Action> {
         KeyCode::F(2) => return Some(Action::OpenShortcutsHelp),
         KeyCode::F(4) if alt => return Some(Action::Quit),
         KeyCode::F(6) => return Some(Action::RunLinter),
+        KeyCode::F(7) => return Some(Action::RunWeb3Test),
         _ => {}
     }
 
@@ -416,6 +437,9 @@ pub fn map_global_shortcut(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('s') if shift => return Some(Action::SaveAll),
             KeyCode::Char('S') => return Some(Action::SaveAll),
             KeyCode::Char('s') => return Some(Action::Save),
+            KeyCode::Char('o') if shift => return Some(Action::OpenFolderDialog),
+            KeyCode::Char('O') => return Some(Action::OpenFolderDialog),
+            KeyCode::Char('o') => return Some(Action::OpenFileDialog),
             _ => {}
         }
     }
