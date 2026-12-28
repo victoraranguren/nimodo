@@ -1,0 +1,562 @@
+%YAML 1.2
+---
+name: JSX / TSX (React)
+file_extensions:
+  - jsx
+  - tsx
+  - ts
+  - mts
+  - cts
+  - mjs
+  - cjs
+scope: source.tsx
+
+contexts:
+  main:
+    - include: expression_body
+
+  expression_body:
+    - include: comments
+    - include: strings
+    - include: regex_literals
+    - include: decorators
+    - include: type_declarations
+    - include: declarations
+    - include: jsx_entry
+    - include: keywords
+    - include: builtins_and_literals
+    - include: numbers
+    - include: type_annotations
+    - include: generic_calls
+    - include: calls_and_members
+    - include: object_keys
+    - include: identifiers
+    - include: punctuation
+    - include: operators
+
+  comments:
+    - match: '^(#!)(.*)$'
+      captures:
+        1: punctuation.definition.comment.tsx
+        2: comment.line.shebang.tsx
+    - match: '/\*\*(?!/)'
+      scope: punctuation.definition.comment.begin.tsx
+      push:
+        - meta_scope: comment.block.documentation.tsx
+        - match: '(@)(?:param|returns?|type|typedef|template|deprecated|example|see|throws|author|default|readonly|override|internal|satisfies|link|augments|callback|enum|extends|implements|interface|member|module|namespace|private|protected|public|since|todo|version|yields?|[A-Za-z_$][A-Za-z0-9_$]*)\b'
+          scope: storage.type.class.jsdoc
+          captures:
+            1: punctuation.definition.block.tag.jsdoc
+        - match: '(\{)([^}\n]+)(\})'
+          captures:
+            1: punctuation.definition.bracket.curly.begin.jsdoc
+            2: entity.name.type.instance.jsdoc
+            3: punctuation.definition.bracket.curly.end.jsdoc
+        - match: '\*/'
+          scope: punctuation.definition.comment.end.tsx
+          pop: true
+    - match: '/\*'
+      scope: punctuation.definition.comment.begin.tsx
+      push:
+        - meta_scope: comment.block.tsx
+        - match: '\*/'
+          scope: punctuation.definition.comment.end.tsx
+          pop: true
+    - match: '//'
+      scope: punctuation.definition.comment.tsx
+      push:
+        - meta_scope: comment.line.double-slash.tsx
+        - match: '\n'
+          pop: true
+
+  strings:
+    - match: '"'
+      scope: punctuation.definition.string.begin.tsx
+      push:
+        - meta_scope: string.quoted.double.tsx
+        - match: '\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\}|.)'
+          scope: constant.character.escape.tsx
+        - match: '"'
+          scope: punctuation.definition.string.end.tsx
+          pop: true
+        - match: '(?=\n)'
+          pop: true
+    - match: "'"
+      scope: punctuation.definition.string.begin.tsx
+      push:
+        - meta_scope: string.quoted.single.tsx
+        - match: '\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\}|.)'
+          scope: constant.character.escape.tsx
+        - match: "'"
+          scope: punctuation.definition.string.end.tsx
+          pop: true
+        - match: '(?=\n)'
+          pop: true
+    - match: '\b([A-Za-z_$][A-Za-z0-9_$]*)(`)'
+      captures:
+        1: entity.name.function.tagged-template.tsx
+        2: string.template.tsx punctuation.definition.string.template.begin.tsx
+      push: template_string
+    - match: '`'
+      scope: string.template.tsx punctuation.definition.string.template.begin.tsx
+      push: template_string
+
+  template_string:
+    - meta_content_scope: string.template.tsx
+    - match: '\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\}|.)'
+      scope: constant.character.escape.tsx
+    - match: '\$\{'
+      scope: punctuation.definition.template-expression.begin.tsx
+      push: template_expression
+    - match: '`'
+      scope: string.template.tsx punctuation.definition.string.template.end.tsx
+      pop: true
+
+  template_expression:
+    - meta_scope: meta.template.expression.tsx
+    - match: '\}'
+      scope: punctuation.definition.template-expression.end.tsx
+      pop: true
+    - match: '\{'
+      scope: punctuation.definition.block.tsx
+      push: brace_block
+    - include: expression_body
+
+  brace_block:
+    - meta_scope: meta.block.tsx
+    - match: '\}'
+      scope: punctuation.definition.block.tsx
+      pop: true
+    - match: '\{'
+      scope: punctuation.definition.block.tsx
+      push: brace_block
+    - include: expression_body
+
+  regex_literals:
+    - match: '\b(return|case|throw)\s+((/)(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+(/))([dgimsuvy]*)'
+      captures:
+        1: keyword.control.flow.tsx
+        2: string.regexp.tsx
+        3: punctuation.definition.string.begin.tsx
+        4: punctuation.definition.string.end.tsx
+        5: keyword.other.tsx
+    - match: '(?<=[=(\[{,:;?!&|^~>])\s*((/)(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+(/))([dgimsuvy]*)'
+      captures:
+        1: string.regexp.tsx
+        2: punctuation.definition.string.begin.tsx
+        3: punctuation.definition.string.end.tsx
+        4: keyword.other.tsx
+
+  decorators:
+    - match: '(@)([A-Za-z_$][A-Za-z0-9_$.]*)'
+      captures:
+        1: punctuation.decorator.tsx
+        2: entity.name.function.tsx
+
+  type_declarations:
+    - match: '\b(interface)\s+([A-Za-z_$][A-Za-z0-9_$]*)'
+      captures:
+        1: storage.type.interface.tsx
+        2: entity.name.type.interface.tsx
+    - match: '\b(type)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?=\s*(?:<|=))'
+      captures:
+        1: storage.type.type.tsx
+        2: entity.name.type.alias.tsx
+    - match: '\b(enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)'
+      captures:
+        1: storage.type.enum.tsx
+        2: entity.name.type.enum.tsx
+    - match: '\b(class)\s+([A-Za-z_$][A-Za-z0-9_$]*)'
+      captures:
+        1: storage.type.class.tsx
+        2: entity.name.type.class.tsx
+    - match: '\b(namespace|module)\s+([A-Za-z_$][A-Za-z0-9_$]*)'
+      captures:
+        1: storage.type.namespace.tsx
+        2: entity.name.type.namespace.tsx
+    - match: '\b(extends|implements)\s+([A-Za-z_$][A-Za-z0-9_$]*)'
+      captures:
+        1: storage.modifier.tsx
+        2: entity.other.inherited-class.tsx
+    - match: '(?<!\.)\b(type)\s+(?=[A-Za-z_$*\{])'
+      captures:
+        1: keyword.control.type.tsx
+
+  declarations:
+    - match: '\b(function)\s*(\*)?\s*([A-Za-z_$][A-Za-z0-9_$]*)'
+      captures:
+        1: storage.type.function.tsx
+        2: keyword.generator.asterisk.tsx
+        3: entity.name.function.tsx
+    - match: '\b(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?=\s*(?::[^=\n]+)?=\s*(?:async\s+)?(?:<[^>{};\n]+>\s*)?(?:\([^)\n]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=>{};\n]+)?=>)'
+      captures:
+        1: storage.type.tsx
+        2: entity.name.function.tsx
+    - match: '\b(const|let|var)\s+([A-Z][A-Z0-9_]+)\b'
+      captures:
+        1: storage.type.tsx
+        2: variable.other.constant.tsx
+    - match: '\b(const|let|var|function)\b'
+      scope: storage.type.tsx
+    - match: '=>'
+      scope: storage.type.function.arrow.tsx
+
+  # JSX Fragments (`<>...</>`), React Components (`<Button>`, `<Motion.Div>`),
+  # and intrinsic HTML/SVG tags (`<div>`, `<section>`, `<svg>`).
+  jsx_entry:
+    # JSX Fragment open: `<>`
+    - match: '(<)(>)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: punctuation.definition.tag.end.tsx
+      push: jsx_fragment_children
+    # Member React Component tag: `<Motion.Div>`, `<Dialog.Content>`, `<motion.div>`
+    - match: '(?<![A-Za-z0-9_$\)\]])(<)([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+)(?=/?>|<[A-Za-z_$]|$|\s+(?:/?>|//|/\*|\{|[A-Za-z_$][A-Za-z0-9_$-]*(?:\s*[=:/?>]|\s|$))|\s*$)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: entity.name.tag.tsx support.class.component.tsx
+      push: jsx_open_tag
+    # PascalCase / React Component tag: `<App>`, `<Button>`, `<HeroSection>`
+    - match: '(?<![A-Za-z0-9_$\)\]])(?!<[A-Za-z_$][A-Za-z0-9_$]*\s*(?:,|\bextends\b|=))(<)([A-Z_$][A-Za-z0-9_$-]*)(?=/?>|<[A-Za-z_$]|$|\s+(?:/?>|//|/\*|\{|[A-Za-z_$][A-Za-z0-9_$-]*(?:\s*[=:/?>]|\s|$))|\s*$)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: entity.name.tag.tsx support.class.component.tsx
+      push: jsx_open_tag
+    # Intrinsic HTML / SVG / Custom Element tag: `<div>`, `<button>`, `<my-widget>`
+    - match: '(?<![A-Za-z0-9_$\)\]])(?!<[A-Za-z_$][A-Za-z0-9_$]*\s*(?:,|\bextends\b|=))(<)([a-z][A-Za-z0-9_-]*)(?=/?>|$|\s+(?:/?>|//|/\*|\{|[A-Za-z_$][A-Za-z0-9_$-]*(?:\s*[=:/?>]|\s|$))|\s*$)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: entity.name.tag.tsx
+      push: jsx_open_tag
+
+  jsx_open_tag:
+    - meta_scope: meta.tag.tsx
+    - include: comments
+    - match: '/>'
+      scope: punctuation.definition.tag.end.tsx
+      pop: true
+    - match: '>'
+      scope: punctuation.definition.tag.end.tsx
+      set: jsx_children
+    # Optional TypeScript generic arguments on JSX components: `<DataTable<User> ... />`
+    - match: '<'
+      scope: punctuation.definition.typeparameters.begin.tsx
+      push: type_arguments
+    - match: '\{'
+      scope: punctuation.section.embedded.begin.tsx
+      push: jsx_expression
+    - match: '"'
+      scope: punctuation.definition.string.begin.tsx
+      push: jsx_attr_string_double
+    - match: "'"
+      scope: punctuation.definition.string.begin.tsx
+      push: jsx_attr_string_single
+    - match: '='
+      scope: keyword.operator.assignment.tsx
+    - match: '([A-Za-z_$][A-Za-z0-9_$-]*)(:)([A-Za-z_$][A-Za-z0-9_$-]*)'
+      captures:
+        1: entity.other.attribute-name.namespace.tsx
+        2: punctuation.separator.namespace.tsx
+        3: entity.other.attribute-name.tsx
+    - match: '[A-Za-z_$][A-Za-z0-9_$-]*'
+      scope: entity.other.attribute-name.tsx
+
+  jsx_attr_string_double:
+    - meta_scope: string.quoted.double.tsx
+    - match: '(&)([a-zA-Z0-9]+|#[0-9]+|#x[0-9a-fA-F]+)(;)'
+      scope: constant.character.entity.tsx
+      captures:
+        1: punctuation.definition.entity.tsx
+        3: punctuation.definition.entity.tsx
+    - match: '"'
+      scope: punctuation.definition.string.end.tsx
+      pop: true
+
+  jsx_attr_string_single:
+    - meta_scope: string.quoted.single.tsx
+    - match: '(&)([a-zA-Z0-9]+|#[0-9]+|#x[0-9a-fA-F]+)(;)'
+      scope: constant.character.entity.tsx
+      captures:
+        1: punctuation.definition.entity.tsx
+        3: punctuation.definition.entity.tsx
+    - match: "'"
+      scope: punctuation.definition.string.end.tsx
+      pop: true
+
+  jsx_fragment_children:
+    - meta_content_scope: meta.jsx.children.tsx
+    - match: '(</)\s*(>)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: punctuation.definition.tag.end.tsx
+      pop: true
+    - include: jsx_children_body
+
+  jsx_children:
+    - meta_content_scope: meta.jsx.children.tsx
+    - match: '(</)\s*([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+)\s*(>)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: entity.name.tag.tsx support.class.component.tsx
+        3: punctuation.definition.tag.end.tsx
+      pop: true
+    - match: '(</)\s*([A-Z_$][A-Za-z0-9_$-]*)\s*(>)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: entity.name.tag.tsx support.class.component.tsx
+        3: punctuation.definition.tag.end.tsx
+      pop: true
+    - match: '(</)\s*([a-z][A-Za-z0-9_-]*)\s*(>)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: entity.name.tag.tsx
+        3: punctuation.definition.tag.end.tsx
+      pop: true
+    - include: jsx_children_body
+
+  jsx_children_body:
+    - match: '(<)(>)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: punctuation.definition.tag.end.tsx
+      push: jsx_fragment_children
+    - match: '(<)([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+)(?=/?>|<[A-Za-z_$]|\s|$)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: entity.name.tag.tsx support.class.component.tsx
+      push: jsx_open_tag
+    - match: '(<)([A-Z_$][A-Za-z0-9_$-]*)(?=/?>|<[A-Za-z_$]|\s|$)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: entity.name.tag.tsx support.class.component.tsx
+      push: jsx_open_tag
+    - match: '(<)([a-z][A-Za-z0-9_-]*)(?=/?>|\s|$)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: entity.name.tag.tsx
+      push: jsx_open_tag
+    - match: '\{'
+      scope: punctuation.section.embedded.begin.tsx
+      push: jsx_expression
+    - match: '(&)([a-zA-Z0-9]+|#[0-9]+|#x[0-9a-fA-F]+)(;)'
+      scope: constant.character.entity.tsx
+      captures:
+        1: punctuation.definition.entity.tsx
+        3: punctuation.definition.entity.tsx
+
+  jsx_expression:
+    - meta_scope: meta.embedded.expression.tsx
+    - match: '\}'
+      scope: punctuation.section.embedded.end.tsx
+      pop: true
+    - match: '\{'
+      scope: punctuation.definition.block.tsx
+      push: brace_block
+    - include: expression_body
+
+  keywords:
+    - match: '(?<!\.)\b(?:import|export|return|if|else|switch|case|for|while|do|break|continue|try|catch|finally|throw|await|yield|with|debugger)\b(?!:)'
+      scope: keyword.control.tsx
+    - match: '(?<!\.)\b(?:from|default|as|satisfies)\b(?!:)'
+      scope: keyword.control.tsx
+    - match: '(?<!\.)\b(?:get|set)\b(?=\s+[A-Za-z_$][A-Za-z0-9_$]*\s*\()'
+      scope: storage.modifier.tsx
+    - match: '(?<!\.)\b(?:async|static|public|private|protected|readonly|abstract|declare|override|extends|implements|using)\b(?!:)'
+      scope: storage.modifier.tsx
+    - match: '(?<!\.)\b(?:new)\b(?!:)'
+      scope: keyword.operator.new.tsx
+    - match: '(?<!\.)\b(?:typeof|keyof|instanceof|delete|void|in|of|infer|is|asserts)\b(?!:)'
+      scope: keyword.operator.expression.tsx
+
+  builtins_and_literals:
+    - match: '(?<!\.)\b(?:true|false)\b'
+      scope: constant.language.boolean.tsx
+    - match: '(?<!\.)\bnull\b'
+      scope: constant.language.null.tsx
+    - match: '(?<!\.)\bundefined\b'
+      scope: constant.language.undefined.tsx
+    - match: '(?<!\.)\b(?:NaN|Infinity)\b'
+      scope: constant.language.tsx
+    - match: '(?<!\.)\b(?:this|super|arguments)\b'
+      scope: variable.language.this.tsx
+    - match: '(?<!\.)\bconsole\b'
+      scope: support.type.object.console.tsx
+    - match: '(?<!\.)\b(?:window|document|navigator|location|history|localStorage|sessionStorage)\b'
+      scope: support.variable.dom.tsx
+    - match: '(?<!\.)\b(?:Math|JSON|Object|Array|String|Number|Boolean|Symbol|BigInt|Date|RegExp|Error|TypeError|RangeError|SyntaxError|Map|Set|WeakMap|WeakSet|Promise|Proxy|Reflect|URL|URLSearchParams|FormData|Headers|Request|Response|AbortController|Intl|React|JSX|Buffer|Uint8Array|Record|Partial|Required|Readonly|Pick|Omit|Exclude|Extract|ReturnType|Parameters|Awaited)\b'
+      scope: support.class.tsx
+    - match: '(?<!\.)\b(?:process|globalThis|module|exports)\b'
+      scope: support.type.object.module.tsx
+
+  numbers:
+    - match: '\b0[xX][0-9a-fA-F][0-9a-fA-F_]*(n)?\b'
+      scope: constant.numeric.hex.tsx
+      captures:
+        1: storage.type.numeric.bigint.tsx
+    - match: '\b0[bB][01][01_]*(n)?\b'
+      scope: constant.numeric.binary.tsx
+      captures:
+        1: storage.type.numeric.bigint.tsx
+    - match: '\b0[oO][0-7][0-7_]*(n)?\b'
+      scope: constant.numeric.octal.tsx
+      captures:
+        1: storage.type.numeric.bigint.tsx
+    - match: '\b[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?(n)?\b'
+      scope: constant.numeric.decimal.tsx
+      captures:
+        1: storage.type.numeric.bigint.tsx
+
+  type_annotations:
+    # TypeScript primitive/builtin type annotations after `:`, `|`, `&`, `as`, or `extends`
+    - match: '(:)\s*(readonly\s+)?(string|number|bigint|boolean|symbol|any|void|never|unknown)\b'
+      captures:
+        1: keyword.operator.type.annotation.tsx
+        2: storage.modifier.tsx
+        3: support.type.primitive.tsx
+    - match: '(:)\s*(readonly\s+)?(object)\b'
+      captures:
+        1: keyword.operator.type.annotation.tsx
+        2: storage.modifier.tsx
+        3: support.type.builtin.tsx
+    - match: '(?<=[|&])\s*(readonly\s+)?(string|number|bigint|boolean|symbol|any|void|never|unknown)\b'
+      captures:
+        1: storage.modifier.tsx
+        2: support.type.primitive.tsx
+    - match: '(?<=[|&])\s*(readonly\s+)?(object)\b'
+      captures:
+        1: storage.modifier.tsx
+        2: support.type.builtin.tsx
+
+  generic_calls:
+    # Generic function/hook calls like `useState<User | null>(null)`, `useState<Record<string, User[]>>({})`,
+    # `useState<(id: string) => void>(fn)`, or `api.get<Token[]>()`
+    - match: '(\?\.|\.)\s*([A-Za-z_$][A-Za-z0-9_$]*)(?=<(?:=>|<[^<>\n;]+>|[^<>\n;])+>\s*\()'
+      captures:
+        1: punctuation.accessor.tsx
+        2: entity.name.function.tsx
+    - match: '\b([A-Za-z_$][A-Za-z0-9_$]*)(?=<(?:=>|<[^<>\n;]+>|[^<>\n;])+>\s*\()'
+      captures:
+        1: entity.name.function.tsx
+    # Type arguments right after identifier: `useState<boolean>`, `Array<string>`, `React.FC<Props>`
+    - match: '(?<=[A-Za-z0-9_$])(<)(?=\s*(?:[A-Z_$][A-Za-z0-9_$]*|(?:string|number|bigint|boolean|symbol|any|void|never|unknown|object|null|undefined|readonly|typeof|keyof)\b|\{|\[|\(|"|''|$))'
+      scope: punctuation.definition.typeparameters.begin.tsx
+      push: type_arguments
+
+  type_arguments:
+    - meta_scope: meta.type.parameters.tsx
+    - match: '=>'
+      scope: storage.type.function.arrow.tsx
+    - match: '>'
+      scope: punctuation.definition.typeparameters.end.tsx
+      pop: true
+    - match: '<'
+      scope: punctuation.definition.typeparameters.begin.tsx
+      push: type_arguments
+    - include: comments
+    - include: strings
+    - include: numbers
+    - match: '\b(?:string|number|bigint|boolean|symbol|any|void|never|unknown)\b'
+      scope: support.type.primitive.tsx
+    - match: '\b(?:object|null|undefined|true|false|this)\b'
+      scope: support.type.builtin.tsx
+    - match: '\b(?:readonly|extends|in|out|const)\b'
+      scope: storage.modifier.tsx
+    - match: '\b(?:keyof|typeof|infer)\b'
+      scope: keyword.operator.expression.tsx
+    - match: '[|&]'
+      scope: keyword.operator.type.tsx
+    - match: '[?:]'
+      scope: keyword.operator.ternary.tsx
+    - match: '\b([A-Za-z_$][A-Za-z0-9_$]*)(?=\??:)'
+      captures:
+        1: variable.other.property.tsx
+    - match: '\b[A-Za-z_$][A-Za-z0-9_$]*\b'
+      scope: entity.name.type.tsx
+    - match: '[{}()\[\],.;=]'
+      scope: punctuation.separator.delimiter.tsx
+
+  calls_and_members:
+    # Method calls: `items.map(...)`, `console.log(...)`, `router?.push(...)`
+    - match: '(\?\.)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?=\()'
+      captures:
+        1: punctuation.accessor.optional.tsx
+        2: entity.name.function.tsx
+    - match: '(\.)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?=\()'
+      captures:
+        1: punctuation.accessor.tsx
+        2: entity.name.function.tsx
+    # Direct function / hook calls: `useState(...)`, `cn(...)`, `handleClick(...)`
+    - match: '\b([A-Za-z_$][A-Za-z0-9_$]*)\s*(?=\()'
+      captures:
+        1: entity.name.function.tsx
+    # Member access: `user.name`, `process.env.API_URL`
+    - match: '(\?\.)\s*([A-Z][A-Z0-9_]+)\b'
+      captures:
+        1: punctuation.accessor.optional.tsx
+        2: variable.other.constant.property.tsx
+    - match: '(\.)\s*([A-Z][A-Z0-9_]+)\b'
+      captures:
+        1: punctuation.accessor.tsx
+        2: variable.other.constant.property.tsx
+    - match: '(\?\.)\s*([A-Za-z_$][A-Za-z0-9_$]*)\b'
+      captures:
+        1: punctuation.accessor.optional.tsx
+        2: variable.other.property.tsx
+    - match: '(\.)\s*([A-Za-z_$][A-Za-z0-9_$]*)\b'
+      captures:
+        1: punctuation.accessor.tsx
+        2: variable.other.property.tsx
+
+  object_keys:
+    # Object literal / interface property keys: `title: ...`, `count?: ...`
+    - match: '\b([A-Za-z_$][A-Za-z0-9_$]*)(\?)(?=:)'
+      captures:
+        1: meta.object-literal.key.tsx
+        2: keyword.operator.optional.tsx
+    - match: '\b([A-Za-z_$][A-Za-z0-9_$]*)(?=:(?!:))'
+      captures:
+        1: meta.object-literal.key.tsx
+
+  identifiers:
+    # Object identifier before `.` or `?.`: `props.title`, `items.length`, `router.push()`
+    - match: '\b([a-z_$][A-Za-z0-9_$]*)(?=\s*\??\.)'
+      scope: variable.other.object.tsx
+    # SCREAMING_SNAKE_CASE constants: `MAX_COUNT`, `API_URL`
+    - match: '\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b'
+      scope: variable.other.constant.tsx
+    # PascalCase types / components / classes: `User`, `CardProps`, `ReactNode`
+    - match: '\b[A-Z][A-Za-z0-9_$]*\b'
+      scope: entity.name.type.tsx
+    # Standard variables & parameters: `count`, `active`, `title`, `prev`
+    - match: '\b[a-z_$][A-Za-z0-9_$]*\b'
+      scope: variable.other.readwrite.tsx
+
+  punctuation:
+    - match: '[{}]'
+      scope: punctuation.definition.block.tsx
+    - match: '[()]'
+      scope: meta.brace.round.tsx
+    - match: '[\[\]]'
+      scope: meta.brace.square.tsx
+    - match: '[,;]'
+      scope: punctuation.separator.delimiter.tsx
+
+  operators:
+    - match: '\.\.\.'
+      scope: keyword.operator.spread.tsx
+    - match: '===|!==|==|!='
+      scope: keyword.operator.comparison.tsx
+    - match: '<=|>=|<<|>>>|>>'
+      scope: keyword.operator.relational.tsx
+    - match: '&&|\|\||\?\?'
+      scope: keyword.operator.logical.tsx
+    - match: '\+=|-=|\*=|/=|%=|\*\*=|&&=|\|\|=|\?\?='
+      scope: keyword.operator.assignment.compound.ts
+    - match: '\+\+|--'
+      scope: keyword.operator.increment.tsx
+    - match: '[?:]'
+      scope: keyword.operator.ternary.tsx
+    - match: '='
+      scope: keyword.operator.assignment.tsx
+    - match: '[+\-*/%<>!&|^~]'
+      scope: keyword.operator.arithmetic.tsx

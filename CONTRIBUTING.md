@@ -14,7 +14,7 @@ src/
     ├── blockchain/          # Comment & test-aware Web3 security analyzer (Solana/Anchor + Solidity), Rent & Storage Slot lenses
     ├── command_palette/     # Ctrl+Shift+P palette, Theme & Icon Theme pickers, Go to Line, Shortcuts Help, Quit confirmation
     ├── diagnostics/         # Async background linters (Bun/Oxlint/Biome/TSC, Cargo, Go, Forge, JSON) & Problems panel
-    ├── editor/              # Rope buffer, atomic grouped undo/redo, multi-cursor, split panes, word wrap, Solidity + syntect highlighting, Error Lens
+    ├── editor/              # Rope buffer, atomic grouped undo/redo, multi-cursor, split panes, word wrap, native JSX/TSX + Solidity + syntect highlighting, Error Lens
     ├── explorer/            # Activity Bar + resizable collapsible File Tree with Git status & VS Code icon theme colors
     ├── extensions/          # Open VSX Registry search, .vsix extractor, VS Code color/icon theme loader, Bun linter installer
     ├── git/                 # Branch info, file statuses, GitLens inline blame, per-line gutter signs, Source Control & Unified Diff modal

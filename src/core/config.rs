@@ -120,6 +120,7 @@ impl UserConfig {
     pub fn theme_id(&self) -> ThemeId {
         match self.theme.as_str() {
             "one-dark" => ThemeId::OneDarkPro,
+            "one-dark-darker" => ThemeId::OneDarkProDarker,
             "tokyo-night" => ThemeId::TokyoNight,
             "dark-plus" => ThemeId::VsCodeDarkPlus,
             "catppuccin" => ThemeId::CatppuccinMocha,
@@ -132,6 +133,7 @@ impl UserConfig {
     pub fn set_builtin_theme(&mut self, id: ThemeId) {
         self.theme = match id {
             ThemeId::OneDarkPro => "one-dark",
+            ThemeId::OneDarkProDarker => "one-dark-darker",
             ThemeId::TokyoNight => "tokyo-night",
             ThemeId::VsCodeDarkPlus => "dark-plus",
             ThemeId::CatppuccinMocha => "catppuccin",

@@ -10,6 +10,8 @@ use crate::core::theme::builtin_one_dark_pro_syntect_theme;
 use crate::features::editor::buffer::Document;
 
 const SOLIDITY_SYNTAX: &str = include_str!("syntaxes/solidity.sublime-syntax");
+const JSX_SYNTAX: &str = include_str!("syntaxes/jsx.sublime-syntax");
+const JSX_SYNTAX_NAME: &str = "JSX / TSX (React)";
 
 /// Styled text segment for a single line.
 #[derive(Debug, Clone)]
@@ -48,6 +50,9 @@ impl SyntaxHighlighter {
             SyntaxDefinition::load_from_str(SOLIDITY_SYNTAX, true, Some("Solidity"))
         {
             syntax_builder.add(solidity);
+        }
+        if let Ok(jsx) = SyntaxDefinition::load_from_str(JSX_SYNTAX, true, Some(JSX_SYNTAX_NAME)) {
+            syntax_builder.add(jsx);
         }
         let syntax_set = syntax_builder.build();
 
@@ -209,17 +214,25 @@ impl SyntaxHighlighter {
 
     fn find_syntax(&self, path: Option<&Path>) -> &SyntaxReference {
         if let Some(p) = path {
-            if let Ok(Some(syntax)) = self.syntax_set.find_syntax_for_file(p) {
-                return syntax;
-            }
-            // Friendly extension fallbacks for modern web3/fullstack files not bundled in syntect defaults.
             let ext = p
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_lowercase();
+            // Built-in `nimodo.jsx-highlight` Core Extension takes priority over syntect's legacy JS grammar
+            // so JSX, TSX, TypeScript, and modern React/Next.js files always get full native highlighting.
+            if matches!(
+                ext.as_str(),
+                "jsx" | "tsx" | "ts" | "mts" | "cts" | "js" | "mjs" | "cjs"
+            ) && let Some(syntax) = self.syntax_set.find_syntax_by_name(JSX_SYNTAX_NAME)
+            {
+                return syntax;
+            }
+            if let Ok(Some(syntax)) = self.syntax_set.find_syntax_for_file(p) {
+                return syntax;
+            }
+            // Friendly extension fallbacks for modern web3/fullstack files not bundled in syntect defaults.
             let fallback_ext = match ext.as_str() {
-                "ts" | "tsx" | "mts" | "cts" | "jsx" => Some("js"),
                 "toml" | "env" => Some("ini"),
                 "prisma" => Some("rs"),
                 "mdx" => Some("md"),
@@ -326,5 +339,331 @@ mod tests {
         assert_eq!(fn_seg.map(|s| s.fg), Some(Color::Rgb(97, 175, 239)));
         assert_eq!(req_seg.map(|s| s.fg), Some(Color::Rgb(97, 175, 239)));
         assert_eq!(msg_seg.map(|s| s.fg), Some(Color::Rgb(224, 108, 117)));
+    }
+
+    #[test]
+    fn loads_default_jsx_tsx_syntax_for_all_react_and_ts_extensions() {
+        let hl = SyntaxHighlighter::new();
+        for file in [
+            "src/App.jsx",
+            "src/Hero.tsx",
+            "src/utils.ts",
+            "src/config.mts",
+            "src/legacy.cts",
+            "src/index.js",
+            "src/cli.mjs",
+            "src/plugin.cjs",
+        ] {
+            let path = PathBuf::from(file);
+            let syntax = hl.find_syntax(Some(&path));
+            assert_eq!(
+                syntax.name, JSX_SYNTAX_NAME,
+                "expected JSX/TSX syntax for {file}"
+            );
+        }
+    }
+
+    #[test]
+    fn highlights_jsx_tsx_components_props_expressions_and_antigravity_palette() {
+        let hl = SyntaxHighlighter::new();
+        let tsx_path = PathBuf::from("src/components/HeroCard.tsx");
+
+        let code = r##""use client";
+import React, { useState, type ReactNode } from "react";
+interface HeroProps { title: string; count?: number; children: ReactNode; }
+const MAX_COUNT = 100;
+export default function HeroCard({ title, count = 0, children }: HeroProps) {
+  const [active, setActive] = useState<boolean>(false);
+  const label = `Mounted: ${title}`;
+  return (
+    <>
+      <section className="rounded-xl p-6" data-testid="hero">
+        {/* Header comment */}
+        <Header.Title size="lg" highlighted>
+          {title} — Don't break "quotes" &nbsp;
+        </Header.Title>
+        <div style={{ opacity: active ? 1 : 0.5 }}>
+          {count < MAX_COUNT && (
+            <Button onClick={() => setActive((prev) => !prev)}>
+              <DataTable<User> rows={items} />
+            </Button>
+          )}
+        </div>
+      </section>
+    </>
+  );
+}
+"##;
+
+        let default_fg = Color::Rgb(171, 178, 191);
+        let lines = hl.highlight_preview(&tsx_path, code, "nimodo-one-dark-pro", 30, default_fg);
+
+        let purple = Color::Rgb(198, 120, 221);
+        let cyan = Color::Rgb(86, 182, 194);
+        let blue = Color::Rgb(97, 175, 239);
+        let gold = Color::Rgb(229, 192, 123);
+        let green = Color::Rgb(152, 195, 121);
+        let orange = Color::Rgb(209, 154, 102);
+        let coral = Color::Rgb(224, 108, 117);
+        let fg = Color::Rgb(171, 178, 191);
+        let comment = Color::Rgb(127, 132, 142);
+
+        let seg_fg = |line_idx: usize, needle: &str| -> Option<Color> {
+            lines[line_idx]
+                .iter()
+                .find(|s| s.text == needle)
+                .map(|s| s.fg)
+        };
+
+        // Line 0: `"use client";`
+        assert!(
+            lines[0]
+                .iter()
+                .any(|s| s.text.contains("use client") && s.fg == green),
+            "line 0: {:?}",
+            lines[0]
+        );
+
+        // Line 1: `import`, `type`, `from` purple; `"react"` green.
+        assert_eq!(seg_fg(1, "import"), Some(purple));
+        assert_eq!(seg_fg(1, "type"), Some(purple));
+        assert_eq!(seg_fg(1, "from"), Some(purple));
+        assert!(
+            lines[1]
+                .iter()
+                .any(|s| s.text.contains("react") && s.fg == green)
+        );
+
+        // Line 2: `interface` purple; `HeroProps`, `string`, `number`, `ReactNode` gold.
+        assert_eq!(seg_fg(2, "interface"), Some(purple));
+        assert_eq!(seg_fg(2, "HeroProps"), Some(gold));
+        assert_eq!(seg_fg(2, "string"), Some(gold));
+        assert_eq!(seg_fg(2, "number"), Some(gold));
+        assert_eq!(seg_fg(2, "ReactNode"), Some(gold));
+
+        // Line 3: `const` purple, `MAX_COUNT` & `100` orange.
+        assert_eq!(seg_fg(3, "const"), Some(purple));
+        assert_eq!(seg_fg(3, "MAX_COUNT"), Some(orange));
+        assert_eq!(seg_fg(3, "100"), Some(orange));
+
+        // Line 4: `HeroCard` blue, `HeroProps` gold.
+        assert_eq!(seg_fg(4, "export"), Some(purple));
+        assert_eq!(seg_fg(4, "function"), Some(purple));
+        assert_eq!(seg_fg(4, "HeroCard"), Some(blue));
+        assert_eq!(seg_fg(4, "HeroProps"), Some(gold));
+
+        // Line 5: `useState<boolean>(false)` — generic hook call NOT misparsed as JSX!
+        assert_eq!(seg_fg(5, "useState"), Some(blue));
+        assert_eq!(seg_fg(5, "boolean"), Some(gold));
+        assert_eq!(seg_fg(5, "false"), Some(orange));
+
+        // Line 6: template literal interpolation `` `Mounted: ${title}` ``.
+        assert_eq!(seg_fg(6, "${"), Some(purple));
+        assert_eq!(seg_fg(6, "title"), Some(coral));
+        assert!(
+            lines[6]
+                .iter()
+                .any(|s| s.text.contains("Mounted:") && s.fg == green)
+        );
+
+        // Line 9: `<section className="rounded-xl p-6" data-testid="hero">`
+        assert_eq!(seg_fg(9, "section"), Some(coral));
+        assert_eq!(seg_fg(9, "className"), Some(orange));
+        assert_eq!(seg_fg(9, "data-testid"), Some(orange));
+        assert_eq!(seg_fg(9, "="), Some(cyan));
+        assert!(
+            lines[9]
+                .iter()
+                .any(|s| s.text.contains("rounded-xl p-6") && s.fg == green)
+        );
+
+        // Line 10: `{/* Header comment */}`
+        assert_eq!(seg_fg(10, "{"), Some(purple));
+        assert!(
+            lines[10]
+                .iter()
+                .any(|s| s.text.contains("Header comment") && s.fg == comment && s.italic),
+            "line 10: {:?}",
+            lines[10]
+        );
+
+        // Line 11: `<Header.Title size="lg" highlighted>` -> component gold, props orange.
+        assert_eq!(seg_fg(11, "Header.Title"), Some(gold));
+        assert_eq!(seg_fg(11, "size"), Some(orange));
+        assert_eq!(seg_fg(11, "highlighted"), Some(orange));
+
+        // Line 12: JSX text with apostrophe + quotes stays fg (never opens a runaway string), `&nbsp;` coral.
+        assert_eq!(seg_fg(12, "{"), Some(purple));
+        assert_eq!(seg_fg(12, "title"), Some(coral));
+        assert!(
+            lines[12]
+                .iter()
+                .any(|s| s.text.contains("Don't break") && s.fg == fg),
+            "apostrophe broke JSX text: {:?}",
+            lines[12]
+        );
+        assert!(
+            lines[12]
+                .iter()
+                .any(|s| s.text.contains("nbsp") && s.fg == coral),
+            "HTML entity not highlighted: {:?}",
+            lines[12]
+        );
+
+        // Line 13: closing `</Header.Title>` still highlights cleanly as gold after apostrophe!
+        assert_eq!(seg_fg(13, "Header.Title"), Some(gold));
+
+        // Line 14: `<div style={{ opacity: active ? 1 : 0.5 }}>` — nested object braces stay balanced!
+        assert_eq!(seg_fg(14, "div"), Some(coral));
+        assert_eq!(seg_fg(14, "style"), Some(orange));
+        assert_eq!(seg_fg(14, "opacity"), Some(coral));
+        assert_eq!(seg_fg(14, "?"), Some(purple));
+        assert_eq!(seg_fg(14, "1"), Some(orange));
+        assert_eq!(seg_fg(14, "0.5"), Some(orange));
+
+        // Line 15: `{count < MAX_COUNT && (` — `<` comparison is cyan, NOT a JSX tag!
+        assert_eq!(seg_fg(15, "count"), Some(coral));
+        assert_eq!(seg_fg(15, "<"), Some(cyan));
+        assert_eq!(seg_fg(15, "MAX_COUNT"), Some(orange));
+        assert_eq!(seg_fg(15, "&&"), Some(cyan));
+
+        // Line 16: `<Button onClick={() => setActive((prev) => !prev)}>`
+        assert_eq!(seg_fg(16, "Button"), Some(gold));
+        assert_eq!(seg_fg(16, "onClick"), Some(orange));
+        assert_eq!(seg_fg(16, "=>"), Some(purple));
+        assert_eq!(seg_fg(16, "setActive"), Some(blue));
+        assert_eq!(seg_fg(16, "prev"), Some(coral));
+
+        // Line 17: `<DataTable<User> rows={items} />` — generic JSX component!
+        assert_eq!(seg_fg(17, "DataTable"), Some(gold));
+        assert_eq!(seg_fg(17, "User"), Some(gold));
+        assert_eq!(seg_fg(17, "rows"), Some(orange));
+        assert_eq!(seg_fg(17, "items"), Some(coral));
+    }
+
+    #[test]
+    fn handles_generic_arrow_functions_and_function_type_arguments_without_breaking_jsx() {
+        let hl = SyntaxHighlighter::new();
+        let tsx_path = PathBuf::from("src/hooks/useData.tsx");
+        let code = "const identity = <T,>(value: T): T => value;\nconst [cb, setCb] = useState<(id: string) => void>(() => {});\nconst [map, setMap] = useState<Record<string, User[]>>({});\nexport const Badge = () => <span className=\"ok\">Done</span>;\n";
+        let lines = hl.highlight_preview(
+            &tsx_path,
+            code,
+            "nimodo-one-dark-pro",
+            10,
+            Color::Rgb(171, 178, 191),
+        );
+
+        let purple = Color::Rgb(198, 120, 221);
+        let blue = Color::Rgb(97, 175, 239);
+        let gold = Color::Rgb(229, 192, 123);
+        let coral = Color::Rgb(224, 108, 117);
+        let orange = Color::Rgb(209, 154, 102);
+
+        // `identity` arrow function generic `<T,>` must NOT enter JSX mode.
+        assert_eq!(
+            lines[0].iter().find(|s| s.text == "identity").map(|s| s.fg),
+            Some(blue)
+        );
+        assert_eq!(
+            lines[0].iter().find(|s| s.text == "=>").map(|s| s.fg),
+            Some(purple)
+        );
+
+        // `useState<(id: string) => void>` — `=>` inside type arguments must NOT pop early!
+        assert_eq!(
+            lines[1].iter().find(|s| s.text == "useState").map(|s| s.fg),
+            Some(blue)
+        );
+        assert_eq!(
+            lines[1].iter().find(|s| s.text == "string").map(|s| s.fg),
+            Some(gold)
+        );
+        assert_eq!(
+            lines[1].iter().find(|s| s.text == "void").map(|s| s.fg),
+            Some(gold)
+        );
+
+        // Nested generics `useState<Record<string, User[]>>({})` keep hook blue and types gold.
+        assert_eq!(
+            lines[2].iter().find(|s| s.text == "useState").map(|s| s.fg),
+            Some(blue)
+        );
+        assert_eq!(
+            lines[2].iter().find(|s| s.text == "Record").map(|s| s.fg),
+            Some(gold)
+        );
+        assert_eq!(
+            lines[2].iter().find(|s| s.text == "string").map(|s| s.fg),
+            Some(gold)
+        );
+        assert_eq!(
+            lines[2].iter().find(|s| s.text == "User").map(|s| s.fg),
+            Some(gold)
+        );
+
+        // Subsequent JSX component still highlights cleanly!
+        assert_eq!(
+            lines[3].iter().find(|s| s.text == "Badge").map(|s| s.fg),
+            Some(blue)
+        );
+        assert_eq!(
+            lines[3].iter().find(|s| s.text == "span").map(|s| s.fg),
+            Some(coral)
+        );
+        assert_eq!(
+            lines[3]
+                .iter()
+                .find(|s| s.text == "className")
+                .map(|s| s.fg),
+            Some(orange)
+        );
+    }
+
+    #[test]
+    fn jsx_scopes_match_real_antigravity_one_dark_pro_darker_json_theme() {
+        use crate::core::theme::Theme;
+
+        // Subset of Victor's exact Antigravity `OneDark-Pro-darker.json` tokenColors.
+        let token_colors: serde_json::Value = serde_json::json!([
+            { "scope": "entity.name.tag", "settings": { "foreground": "#e06c75" } },
+            { "scope": "support.class, entity.name.type.class", "settings": { "foreground": "#e5c07b" } },
+            { "scope": "entity.other.attribute-name", "settings": { "foreground": "#d19a66" } },
+            { "scope": "punctuation.section.embedded.begin,punctuation.section.embedded.end", "settings": { "foreground": "#c678dd" } },
+            { "scope": "string", "settings": { "foreground": "#98c379" } },
+            { "scope": "entity.name.function", "settings": { "foreground": "#61afef" } },
+            { "scope": "support.type.primitive.tsx,support.type.builtin.tsx", "settings": { "foreground": "#e5c07b" } },
+            { "scope": "keyword.operator.assignment", "settings": { "foreground": "#56b6c2" } }
+        ]);
+        let colors = serde_json::Map::new();
+        let (ui_theme, syntect_opt) = Theme::from_vscode_json(
+            "One Dark Pro Darker".to_string(),
+            "test-one-dark-pro-darker".to_string(),
+            &colors,
+            token_colors.as_array().expect("tokenColors array"),
+        );
+
+        let mut hl = SyntaxHighlighter::new();
+        hl.register_theme(
+            ui_theme.syntect_theme.clone(),
+            syntect_opt.expect("syntect theme built"),
+        );
+
+        let path = PathBuf::from("src/App.jsx");
+        let code = "<Card title=\"Cubico\"><div onClick={handleClick}>Hi</div></Card>\n";
+        let lines = hl.highlight_preview(
+            &path,
+            code,
+            &ui_theme.syntect_theme,
+            5,
+            Color::Rgb(171, 178, 191),
+        );
+
+        let seg = |t: &str| lines[0].iter().find(|s| s.text == t).map(|s| s.fg);
+        assert_eq!(seg("Card"), Some(Color::Rgb(229, 192, 123)));
+        assert_eq!(seg("title"), Some(Color::Rgb(209, 154, 102)));
+        assert_eq!(seg("div"), Some(Color::Rgb(224, 108, 117)));
+        assert_eq!(seg("onClick"), Some(Color::Rgb(209, 154, 102)));
+        assert_eq!(seg("{"), Some(Color::Rgb(198, 120, 221)));
     }
 }

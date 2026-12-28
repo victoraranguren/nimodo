@@ -14,16 +14,18 @@ pub enum ThemeId {
     CatppuccinMocha,
     Dracula,
     GruvboxDark,
+    OneDarkProDarker,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 6] = [
+    pub const ALL: [ThemeId; 7] = [
         ThemeId::OneDarkPro,
         ThemeId::TokyoNight,
         ThemeId::VsCodeDarkPlus,
         ThemeId::CatppuccinMocha,
         ThemeId::Dracula,
         ThemeId::GruvboxDark,
+        ThemeId::OneDarkProDarker,
     ];
 
     pub fn name(self) -> &'static str {
@@ -34,6 +36,7 @@ impl ThemeId {
             Self::CatppuccinMocha => "Catppuccin Mocha",
             Self::Dracula => "Dracula",
             Self::GruvboxDark => "Gruvbox Dark",
+            Self::OneDarkProDarker => "One Dark Pro Darker",
         }
     }
 
@@ -44,7 +47,8 @@ impl ThemeId {
             Self::VsCodeDarkPlus => Self::CatppuccinMocha,
             Self::CatppuccinMocha => Self::Dracula,
             Self::Dracula => Self::GruvboxDark,
-            Self::GruvboxDark => Self::OneDarkPro,
+            Self::GruvboxDark => Self::OneDarkProDarker,
+            Self::OneDarkProDarker => Self::OneDarkPro,
         }
     }
 
@@ -242,6 +246,38 @@ impl ThemeId {
                 bracket_match_bg: Color::Rgb(90, 82, 76),
                 syntect_theme: "base16-eighties.dark".to_string(),
             },
+            Self::OneDarkProDarker => Theme {
+                display_name: self.name().to_string(),
+                bg: Color::Rgb(35, 39, 46),
+                bg_sidebar: Color::Rgb(30, 34, 39),
+                bg_activity_bar: Color::Rgb(35, 39, 46),
+                bg_tab_bar: Color::Rgb(30, 34, 39),
+                bg_tab_active: Color::Rgb(35, 39, 46),
+                bg_cursor_line: Color::Rgb(44, 49, 60),
+                bg_selection: Color::Rgb(62, 68, 81),
+                bg_search_match: Color::Rgb(75, 82, 99),
+                bg_search_current: Color::Rgb(209, 154, 102),
+                bg_modal: Color::Rgb(30, 34, 39),
+                bg_modal_selected: Color::Rgb(44, 49, 58),
+                bg_status_bar: Color::Rgb(30, 34, 39),
+                bg_status_accent: Color::Rgb(77, 120, 204),
+                bg_status_secondary: Color::Rgb(44, 49, 58),
+                fg: Color::Rgb(171, 178, 191),
+                fg_dim: Color::Rgb(127, 132, 142),
+                fg_gutter: Color::Rgb(73, 81, 98),
+                fg_gutter_active: Color::Rgb(171, 178, 191),
+                fg_status_accent: Color::Rgb(248, 250, 253),
+                border: Color::Rgb(62, 68, 82),
+                border_focused: Color::Rgb(97, 175, 239),
+                accent: Color::Rgb(97, 175, 239),
+                accent_secondary: Color::Rgb(198, 120, 221),
+                git_added: Color::Rgb(152, 195, 121),
+                git_modified: Color::Rgb(229, 192, 123),
+                git_deleted: Color::Rgb(224, 108, 117),
+                match_highlight: Color::Rgb(209, 154, 102),
+                bracket_match_bg: Color::Rgb(81, 90, 107),
+                syntect_theme: "nimodo-one-dark-pro".to_string(),
+            },
         }
     }
 }
@@ -434,17 +470,31 @@ fn build_syntect_theme(
         if scope_expr.trim().is_empty() {
             continue;
         }
-        let Ok(selector) = ScopeSelectors::from_str(&scope_expr) else {
-            continue;
+        let style_mod = StyleModifier {
+            foreground: fg,
+            background: bg,
+            font_style,
         };
-        scopes.push(ThemeItem {
-            scope: selector,
-            style: StyleModifier {
-                foreground: fg,
-                background: bg,
-                font_style,
-            },
-        });
+        if let Ok(selector) = ScopeSelectors::from_str(&scope_expr) {
+            scopes.push(ThemeItem {
+                scope: selector,
+                style: style_mod,
+            });
+        } else {
+            // Some VS Code themes include CSS-like `>` child combinators in a single entry;
+            // salvage all valid comma-separated sibling selectors instead of dropping the rule.
+            for part in scope_expr.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty()
+                    && let Ok(selector) = ScopeSelectors::from_str(trimmed)
+                {
+                    scopes.push(ThemeItem {
+                        scope: selector,
+                        style: style_mod,
+                    });
+                }
+            }
+        }
     }
 
     if scopes.is_empty() {
@@ -490,36 +540,53 @@ fn parse_hex_syntect(raw: &str) -> Option<SyntectColor> {
     }
 }
 
-/// Handcrafted authentic Atom / VS Code One Dark Pro syntax theme for `syntect`.
+/// Handcrafted authentic Antigravity / VS Code One Dark Pro (Darker) syntax theme for `syntect`,
+/// aligned with `zhuangtongfa.material-theme` (`OneDark-Pro-darker.json`) tokenColors for JSX/TSX,
+/// TypeScript, JavaScript, Rust, Solidity, and Markdown.
 pub fn builtin_one_dark_pro_syntect_theme() -> SyntectTheme {
     let rules: &[(&str, &str, FontStyle)] = &[
         (
             "comment, punctuation.definition.comment",
-            "#5C6370",
+            "#7F848E",
             FontStyle::ITALIC,
         ),
         (
-            "keyword, storage.type, storage.modifier, keyword.control",
+            "storage.type.class.jsdoc, keyword.other.documentation",
+            "#C678DD",
+            FontStyle::ITALIC,
+        ),
+        (
+            "entity.name.type.instance.jsdoc",
+            "#E5C07B",
+            FontStyle::ITALIC,
+        ),
+        (
+            "meta.embedded, meta.template.expression, meta.jsx.children, meta.tag, punctuation.definition.tag, punctuation.definition.block, meta.brace, punctuation.separator.delimiter, punctuation.separator.key-value, keyword.operator.type.annotation, punctuation.accessor.tsx, punctuation.accessor.optional.tsx",
+            "#ABB2BF",
+            FontStyle::empty(),
+        ),
+        (
+            "keyword, storage, storage.type, storage.modifier, keyword.control, keyword.operator.new, keyword.operator.expression, keyword.operator.ternary, keyword.operator.optional, keyword.operator.type, punctuation.section.embedded.begin, punctuation.section.embedded.end, punctuation.definition.template-expression.begin, punctuation.definition.template-expression.end",
             "#C678DD",
             FontStyle::empty(),
         ),
         (
-            "keyword.operator, punctuation.accessor",
+            "keyword.operator, keyword.operator.assignment, keyword.operator.comparison, keyword.operator.relational, keyword.operator.logical, keyword.operator.arithmetic, keyword.operator.increment, keyword.operator.decrement, keyword.operator.spread, keyword.operator.assignment.compound.ts, punctuation.accessor",
             "#56B6C2",
             FontStyle::empty(),
         ),
         (
-            "entity.name.function, meta.function-call, support.function, variable.function",
+            "entity.name.function, meta.function-call, support.function, variable.function, punctuation.decorator",
             "#61AFEF",
             FontStyle::empty(),
         ),
         (
-            "entity.name.type, entity.name.struct, entity.name.enum, entity.name.class, entity.name.trait, support.type, support.class",
+            "entity.name.type, entity.name.struct, entity.name.enum, entity.name.class, entity.name.trait, entity.other.inherited-class, support.type, support.class, support.class.component, variable.other.object, entity.name.namespace, variable.language.this.tsx, variable.language.super.tsx",
             "#E5C07B",
             FontStyle::empty(),
         ),
         (
-            "string, punctuation.definition.string, string.quoted",
+            "string, punctuation.definition.string, string.quoted, string.template",
             "#98C379",
             FontStyle::empty(),
         ),
@@ -529,12 +596,12 @@ pub fn builtin_one_dark_pro_syntect_theme() -> SyntectTheme {
             FontStyle::empty(),
         ),
         (
-            "variable.parameter, variable.other.member, entity.name.tag, variable.language",
+            "variable.parameter, variable.other.member, variable.other.readwrite, variable.other.property, variable.other.constant.property, meta.object-literal.key, entity.name.tag, variable.language, support.type.object.console, support.variable.dom, constant.character.entity",
             "#E06C75",
             FontStyle::empty(),
         ),
         (
-            "constant.character.escape, support.constant, entity.name.namespace",
+            "constant.character.escape, support.constant, string.regexp",
             "#56B6C2",
             FontStyle::empty(),
         ),

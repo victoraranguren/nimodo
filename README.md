@@ -30,9 +30,11 @@ Many engineers love the speed and look of terminal editors like Neovim (Telescop
   - `Ctrl+S`, `Ctrl+C/X/V` (X11/Wayland + OSC 52), atomic grouped `Ctrl+Z/Y`, **Multi-Cursor (`Ctrl+D`, `Alt+Click`, `Esc`)**, **50/50 Split Editor Panes (`Ctrl+\`, `Alt+\`)**, and **Visual Word Wrap (`Alt+Z`)** with accurate mouse hit-testing.
   - **Resizable File Explorer Sidebar** (drag the right border `16..=64` cols or `Alt+Shift+←/→`, persisted in `~/.config/nimodo/config.json`).
   - **Independent Editor & Terminal Zoom** (`Ctrl+Scroll` or `Ctrl+=`/`Ctrl+-`/`Ctrl+0`) with live Alacritty/Kitty font IPC and automatic focus-aware profile switching.
-- **Full VS Code Color & Icon Theme Compatibility**:
+- **Full VS Code & Antigravity Color & Icon Theme Compatibility**:
   - Loads UI `colors` and syntax `tokenColors` (with `"include"` inheritance) plus VS Code `contributes.iconThemes` (including authentic SVG accent color extraction for **Material Icon Theme**, **vscode-icons**, and **Symbols**).
-  - Auto-discovers installed extensions from `~/.vscode/extensions/` and downloads new `.vsix` packs live from Open VSX (`Ctrl+Shift+X`) with live-preview pickers.
+  - Auto-discovers installed extensions from `~/.antigravity/extensions/` and `~/.vscode/extensions/`, ships with **One Dark Pro** & **One Dark Pro Darker** syntax palettes, and downloads new `.vsix` packs live from Open VSX (`Ctrl+Shift+X`) with live-preview pickers.
+- **Built-in JSX / TSX Highlight (`nimodo.jsx-highlight` Core Extension)**:
+  - Native, zero-dependency syntax highlighting enabled by default for **JSX, TSX, TypeScript, and modern JavaScript/React** (`.jsx`, `.tsx`, `.ts`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs`) with authentic Antigravity / VS Code TextMate scopes (`entity.name.tag`, `support.class.component`, `entity.other.attribute-name`, `punctuation.section.embedded`, template interpolations, TS generics, fragments, and nested expressions).
 - **Native Incremental LSP + Bun-Accelerated Linters**:
   - Built-in JSON-RPC LSP client (`rust-analyzer`, `vtsls`/`typescript-language-server`, `gopls`, `solidity-language-server`, `pyright`) with incremental `didChange`, 80 ms debounce, UTF-16 column mapping, **Autocomplete (`Ctrl+Space`)**, **Go to Definition (`F12` / `Ctrl+Click`)**, and **Hover (`F3` / `Alt+H`)**.
   - Background linters for **TypeScript/JS/Next.js via Bun** (`oxlint`, `biome`, `tsc --noEmit`, `eslint`, `bun build`), **Rust** (`cargo check` / `clippy`), **Go** (`golangci-lint` / `go vet`), **Solidity** (`forge build`), and **JSON**, surfaced inline via Error Lens and `PROBLEMS` (`Ctrl+Shift+M`).

@@ -20,6 +20,7 @@ use crate::shared::icons::IconMode;
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliTheme {
     OneDark,
+    OneDarkDarker,
     TokyoNight,
     DarkPlus,
     Catppuccin,
@@ -31,6 +32,7 @@ impl From<CliTheme> for ThemeId {
     fn from(value: CliTheme) -> Self {
         match value {
             CliTheme::OneDark => ThemeId::OneDarkPro,
+            CliTheme::OneDarkDarker => ThemeId::OneDarkProDarker,
             CliTheme::TokyoNight => ThemeId::TokyoNight,
             CliTheme::DarkPlus => ThemeId::VsCodeDarkPlus,
             CliTheme::Catppuccin => ThemeId::CatppuccinMocha,

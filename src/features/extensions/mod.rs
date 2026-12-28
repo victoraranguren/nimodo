@@ -146,6 +146,7 @@ impl ExtensionsState {
 
     pub fn rescan_installed(&mut self) {
         self.installed_ids.clear();
+        self.installed_ids.push("nimodo.jsx-highlight".to_string());
         self.installed_ids.push("nimodo.media-viewer".to_string());
         self.installed_themes.clear();
         self.installed_icon_themes.clear();
@@ -173,14 +174,15 @@ impl ExtensionsState {
         self.installed_ids.sort();
         self.installed_ids.dedup();
 
-        // 2. Auto-discover VS Code color & icon themes already installed on this machine
-        //    (~/.vscode/extensions and ~/.vscode-oss/extensions).
+        // 2. Auto-discover Antigravity & VS Code color & icon themes already installed on this machine
+        //    (~/.antigravity/extensions, ~/.vscode/extensions, and ~/.vscode-oss/extensions).
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            for vscode_ext_root in [
-                home.join(".vscode").join("extensions"),
-                home.join(".vscode-oss").join("extensions"),
+            for (source_label, ide_ext_root) in [
+                ("Antigravity", home.join(".antigravity").join("extensions")),
+                ("VS Code", home.join(".vscode").join("extensions")),
+                ("VS Code", home.join(".vscode-oss").join("extensions")),
             ] {
-                if let Ok(entries) = fs::read_dir(&vscode_ext_root) {
+                if let Ok(entries) = fs::read_dir(&ide_ext_root) {
                     let mut dirs: Vec<_> = entries
                         .flatten()
                         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
@@ -189,7 +191,7 @@ impl ExtensionsState {
                     dirs.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
                     for entry in dirs {
                         let folder = entry.file_name().to_string_lossy().into_owned();
-                        let tag = format!("VS Code · {folder}");
+                        let tag = format!("{source_label} · {folder}");
                         self.installed_themes
                             .extend(scan_themes_in_vscode_dir(&entry.path(), &tag));
                         self.installed_icon_themes
@@ -254,6 +256,12 @@ impl ExtensionsState {
         let Some(ext) = self.selected_extension().cloned() else {
             return;
         };
+        if ext.id == "nimodo.jsx-highlight" {
+            self.status_line =
+                "nimodo JSX / TSX Highlight is built into the core editor and always active ✓"
+                    .to_string();
+            return;
+        }
         if ext.id == "nimodo.media-viewer" {
             self.status_line =
                 "nimodo Media Viewer is built into the core editor and always active ✓".to_string();
@@ -295,6 +303,12 @@ impl ExtensionsState {
 
     pub fn uninstall_selected(&mut self) -> Option<String> {
         let ext = self.selected_extension()?.clone();
+        if ext.id == "nimodo.jsx-highlight" {
+            self.status_line =
+                "nimodo JSX / TSX Highlight is a built-in core extension and cannot be uninstalled"
+                    .to_string();
+            return None;
+        }
         if ext.id == "nimodo.media-viewer" {
             self.status_line =
                 "nimodo Media Viewer is a built-in core extension and cannot be uninstalled"
@@ -866,6 +880,18 @@ fn curated_extensions() -> Vec<MarketplaceExtension> {
             category: "Linter (Solidity)".to_string(),
         },
         MarketplaceExtension {
+            id: "nimodo.jsx-highlight".to_string(),
+            namespace: "nimodo".to_string(),
+            name: "jsx-highlight".to_string(),
+            display_name: "nimodo JSX / TSX Highlight (Built-in Core)".to_string(),
+            description: "Default native syntax highlighting for JSX, TSX, TypeScript, and React/Next.js (.jsx/.tsx/.ts/.js) using Antigravity/VS Code TextMate scopes and One Dark Pro Darker colors.".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            download_url: None,
+            bun_package: None,
+            linter_tag: None,
+            category: "Built-in Core".to_string(),
+        },
+        MarketplaceExtension {
             id: "nimodo.media-viewer".to_string(),
             namespace: "nimodo".to_string(),
             name: "media-viewer".to_string(),
@@ -1060,5 +1086,21 @@ mod tests {
         let cleaned = strip_jsonc(raw);
         let parsed: Result<Value, _> = serde_json::from_str(&cleaned);
         assert!(parsed.is_ok(), "cleaned json failed: {cleaned}");
+    }
+
+    #[test]
+    fn built_in_jsx_highlight_extension_is_installed_by_default_and_protected() {
+        let mut ext = ExtensionsState::new();
+        assert!(ext.is_installed("nimodo.jsx-highlight"));
+        let idx = ext
+            .results
+            .iter()
+            .position(|e| e.id == "nimodo.jsx-highlight")
+            .expect("nimodo.jsx-highlight must be in curated extensions");
+        assert_eq!(ext.results[idx].category, "Built-in Core");
+
+        ext.selected = idx;
+        assert!(ext.uninstall_selected().is_none());
+        assert!(ext.is_installed("nimodo.jsx-highlight"));
     }
 }
