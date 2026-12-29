@@ -53,8 +53,21 @@ pub fn render_tasks_sidebar(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    let prompt_inner_w = inner.width.saturating_sub(2).max(1) as usize;
+    let prompt_lines = match &tasks.prompt {
+        Some(TaskPrompt::NewTask { input } | TaskPrompt::EditTask { input, .. }) => {
+            Some(wrap_prompt_lines(input, prompt_inner_w))
+        }
+        _ => None,
+    };
     let prompt_height = match &tasks.prompt {
-        Some(TaskPrompt::NewTask { .. } | TaskPrompt::EditTask { .. }) => 3,
+        Some(TaskPrompt::NewTask { .. } | TaskPrompt::EditTask { .. }) => {
+            let max_lines = inner.height.saturating_sub(6).clamp(1, 8) as usize;
+            let visible = prompt_lines
+                .as_ref()
+                .map_or(1, |lines| lines.len().clamp(1, max_lines));
+            (visible as u16) + 2
+        }
         Some(TaskPrompt::AttachCommit { .. }) => 9,
         None => 0,
     };
@@ -102,7 +115,7 @@ pub fn render_tasks_sidebar(
                 Style::default().fg(theme.fg_dim),
             )),
             Line::from(Span::styled(
-                " Stored locally in SQLite.",
+                " Saved locally for this project.",
                 Style::default().fg(theme.fg_dim),
             )),
         ])
@@ -138,10 +151,9 @@ pub fn render_tasks_sidebar(
 
             let delete_str = " ×";
             let del_w = if is_selected { 2 } else { 0 };
-            let avail_title = max_w.saturating_sub(check_w as usize + del_w + 1);
-            let title_txt = truncate_text(&item.title, avail_title);
-            let used = check_w as usize + title_txt.width() + del_w;
-            let pad = max_w.saturating_sub(used);
+            let avail_first = max_w.saturating_sub(check_w as usize + del_w + 1).max(1);
+            let wrapped_title = wrap_lines(&item.title, avail_first);
+            let row_start_y = y;
 
             let mut title_style = Style::default()
                 .fg(if item.done { theme.fg_dim } else { theme.fg })
@@ -150,37 +162,70 @@ pub fn render_tasks_sidebar(
                 title_style = title_style.add_modifier(Modifier::CROSSED_OUT);
             }
 
-            let mut spans = vec![
-                Span::styled(
-                    check_str,
-                    Style::default()
-                        .fg(check_color)
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(title_txt, title_style),
-            ];
-            if pad > 0 {
-                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+            let max_title_lines = 3usize;
+            let mut rendered_title_rows = 0u16;
+            for (t_idx, raw_line) in wrapped_title.iter().take(max_title_lines).enumerate() {
+                if y >= max_y {
+                    break;
+                }
+                let is_last_clipped =
+                    t_idx + 1 == max_title_lines && wrapped_title.len() > max_title_lines;
+                let display_line = if is_last_clipped {
+                    truncate_text(&format!("{raw_line}…"), avail_first)
+                } else {
+                    raw_line.clone()
+                };
+                if t_idx == 0 {
+                    let used = check_w as usize + display_line.width() + del_w;
+                    let pad = max_w.saturating_sub(used);
+                    let mut spans = vec![
+                        Span::styled(
+                            check_str,
+                            Style::default()
+                                .fg(check_color)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(display_line, title_style),
+                    ];
+                    if pad > 0 {
+                        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+                    }
+                    if is_selected {
+                        spans.push(Span::styled(
+                            delete_str,
+                            Style::default().fg(theme.git_deleted).bg(bg),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
+                } else {
+                    let indent = " ".repeat(check_w as usize);
+                    let used = check_w as usize + display_line.width();
+                    let pad = max_w.saturating_sub(used);
+                    lines.push(Line::from(vec![
+                        Span::styled(indent, Style::default().bg(bg)),
+                        Span::styled(display_line, title_style),
+                        Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+                    ]));
+                }
+                y += 1;
+                rendered_title_rows += 1;
             }
-            if is_selected {
-                spans.push(Span::styled(
-                    delete_str,
-                    Style::default().fg(theme.git_deleted).bg(bg),
-                ));
-            }
-            lines.push(Line::from(spans));
 
-            let row_rect = Rect::new(list_area.x, y, list_area.width, 1);
-            let check_rect = Rect::new(list_area.x, y, check_w.min(list_area.width), 1);
+            let row_rect = Rect::new(
+                list_area.x,
+                row_start_y,
+                list_area.width,
+                rendered_title_rows.max(1),
+            );
+            let check_rect = Rect::new(list_area.x, row_start_y, check_w.min(list_area.width), 1);
             let delete_rect = if is_selected && list_area.width >= 2 {
-                Rect::new(list_area.x + list_area.width - 2, y, 2, 1)
+                Rect::new(list_area.x + list_area.width - 2, row_start_y, 2, 1)
             } else {
                 Rect::default()
             };
 
             let mut commit_rect = Rect::default();
-            y += 1;
 
             if let Some(hash) = &item.commit_hash
                 && y < max_y
@@ -220,10 +265,15 @@ pub fn render_tasks_sidebar(
     let hint_area = if let Some(prompt) = &tasks.prompt {
         let prompt_area = chunks[3];
         match prompt {
-            TaskPrompt::NewTask { input } => {
+            TaskPrompt::NewTask { .. } | TaskPrompt::EditTask { .. } => {
+                let title_lbl = if matches!(prompt, TaskPrompt::NewTask { .. }) {
+                    " New Task "
+                } else {
+                    " Edit Task "
+                };
                 let pblock = Block::default()
                     .title(Span::styled(
-                        " New Task ",
+                        title_lbl,
                         Style::default()
                             .fg(theme.accent)
                             .add_modifier(Modifier::BOLD),
@@ -233,34 +283,24 @@ pub fn render_tasks_sidebar(
                     .style(Style::default().bg(theme.bg_modal));
                 let pinner = pblock.inner(prompt_area);
                 frame.render_widget(pblock, prompt_area);
+                let all_lines = prompt_lines.as_deref().unwrap_or(&[]);
+                let max_show = pinner.height as usize;
+                let skip = all_lines.len().saturating_sub(max_show);
+                let shown: Vec<&String> = all_lines.iter().skip(skip).collect();
+                let rendered: Vec<Line> = shown
+                    .iter()
+                    .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(theme.fg))))
+                    .collect();
                 frame.render_widget(
-                    Paragraph::new(input.as_str())
+                    Paragraph::new(rendered)
                         .style(Style::default().fg(theme.fg).bg(theme.bg_modal)),
                     pinner,
                 );
-                let cx = pinner.x + (input.width() as u16).min(pinner.width.saturating_sub(1));
-                cursor = Some((cx, pinner.y));
-            }
-            TaskPrompt::EditTask { input, .. } => {
-                let pblock = Block::default()
-                    .title(Span::styled(
-                        " Edit Task ",
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(theme.border_focused))
-                    .style(Style::default().bg(theme.bg_modal));
-                let pinner = pblock.inner(prompt_area);
-                frame.render_widget(pblock, prompt_area);
-                frame.render_widget(
-                    Paragraph::new(input.as_str())
-                        .style(Style::default().fg(theme.fg).bg(theme.bg_modal)),
-                    pinner,
-                );
-                let cx = pinner.x + (input.width() as u16).min(pinner.width.saturating_sub(1));
-                cursor = Some((cx, pinner.y));
+                if let Some(last) = shown.last() {
+                    let cx = pinner.x + (last.width() as u16).min(pinner.width.saturating_sub(1));
+                    let cy = pinner.y + (shown.len().saturating_sub(1) as u16);
+                    cursor = Some((cx, cy));
+                }
             }
             TaskPrompt::AttachCommit {
                 commits,
@@ -413,7 +453,7 @@ fn render_tasks_toolbar(frame: &mut Frame, area: Rect, tasks: &mut TasksState, t
 
 fn render_progress_bar(frame: &mut Frame, area: Rect, tasks: &TasksState, theme: &Theme) {
     if let Some(err) = &tasks.last_error {
-        let clipped = truncate_text(&format!(" SQLite error: {err}"), area.width as usize);
+        let clipped = truncate_text(&format!(" Storage error: {err}"), area.width as usize);
         frame.render_widget(
             Paragraph::new(Span::styled(
                 clipped,
@@ -437,7 +477,7 @@ fn render_progress_bar(frame: &mut Frame, area: Rect, tasks: &TasksState, theme:
         let left = tasks.pending_count();
         format!(" {bar} {pct}% · {left} left")
     } else {
-        " Stay focused · SQLite local".to_string()
+        " Stay focused · 0 tasks".to_string()
     };
     let clipped = truncate_text(&text, area.width as usize);
     frame.render_widget(
@@ -452,6 +492,69 @@ fn render_progress_bar(frame: &mut Frame, area: Rect, tasks: &TasksState, theme:
         .style(Style::default().bg(theme.bg_sidebar)),
         area,
     );
+}
+
+fn wrap_prompt_lines(text: &str, max_width: usize) -> Vec<String> {
+    let w = max_width.max(1);
+    let mut lines = wrap_lines(text, w);
+    if let Some(last) = lines.last()
+        && last.width() >= w
+    {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn wrap_lines(text: &str, max_width: usize) -> Vec<String> {
+    let w = max_width.max(1);
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut cur_w = 0usize;
+    let mut last_space_byte: Option<usize> = None;
+
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines.push(std::mem::take(&mut current));
+            cur_w = 0;
+            last_space_byte = None;
+            continue;
+        }
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cur_w + cw > w && !current.is_empty() {
+            if let Some(sp) = last_space_byte {
+                let tail = current[sp..].trim_start().to_string();
+                let head = current[..sp].trim_end().to_string();
+                lines.push(head);
+                cur_w = tail.width();
+                current = tail;
+                last_space_byte = None;
+                if ch == ' ' && current.is_empty() {
+                    continue;
+                }
+            } else {
+                lines.push(std::mem::take(&mut current));
+                cur_w = 0;
+                last_space_byte = None;
+                if ch == ' ' {
+                    continue;
+                }
+            }
+        }
+        if ch == ' ' {
+            last_space_byte = Some(current.len());
+        }
+        current.push(ch);
+        cur_w += cw;
+    }
+
+    lines.push(current);
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn truncate_text(s: &str, max_width: usize) -> String {
@@ -474,4 +577,88 @@ fn truncate_text(s: &str, max_width: usize) -> String {
     }
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::theme::ThemeId;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::path::Path;
+
+    #[test]
+    fn wraps_prompt_lines_cleanly_at_word_boundaries() {
+        assert_eq!(wrap_prompt_lines("hi", 10), vec!["hi"]);
+        assert_eq!(
+            wrap_prompt_lines("Hacer commit de la estructura", 16),
+            vec!["Hacer commit de", "la estructura"]
+        );
+        assert_eq!(wrap_prompt_lines("123456", 6), vec!["123456", ""]);
+    }
+
+    #[test]
+    fn prompt_box_grows_upward_for_long_task_text() {
+        let theme = ThemeId::TokyoNight.palette();
+        let area = Rect::new(0, 0, 26, 20);
+        let backend = TestBackend::new(26, 20);
+        let mut terminal = Terminal::new(backend).expect("backend");
+
+        let find_title_y = |term: &Terminal<TestBackend>| -> u16 {
+            let buf = term.backend().buffer();
+            (0..20)
+                .find(|&y| {
+                    let row: String = (0..26).map(|x| buf[(x, y)].symbol()).collect();
+                    row.contains("New Task")
+                })
+                .expect("New Task border row")
+        };
+
+        let mut tasks = TasksState::open_in_memory(Path::new("/tmp/nimodo_wrap_test"));
+        tasks.prompt = Some(TaskPrompt::NewTask {
+            input: "Short".to_string(),
+        });
+        let mut short_cursor = None;
+        terminal
+            .draw(|f| {
+                short_cursor = render_tasks_sidebar(
+                    f,
+                    area,
+                    &mut tasks,
+                    &theme,
+                    true,
+                    false,
+                    IconMode::Unicode,
+                );
+            })
+            .expect("draw short");
+        let short_top_y = find_title_y(&terminal);
+        let short_cur_y = short_cursor.expect("short cursor").1;
+
+        tasks.prompt = Some(TaskPrompt::NewTask {
+            input: "Hacer commit de la estructura inicial y revisar todos los estilos".to_string(),
+        });
+        let mut long_cursor = None;
+        terminal
+            .draw(|f| {
+                long_cursor = render_tasks_sidebar(
+                    f,
+                    area,
+                    &mut tasks,
+                    &theme,
+                    true,
+                    false,
+                    IconMode::Unicode,
+                );
+            })
+            .expect("draw long");
+        let long_top_y = find_title_y(&terminal);
+        let long_cur_y = long_cursor.expect("long cursor").1;
+
+        assert!(
+            long_top_y < short_top_y,
+            "expected prompt top border to move upward ({long_top_y} < {short_top_y})"
+        );
+        assert_eq!(long_cur_y, short_cur_y);
+    }
 }
