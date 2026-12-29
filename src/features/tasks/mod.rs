@@ -1,3 +1,4 @@
+pub mod markdown;
 pub mod view;
 
 use std::fs;
@@ -8,11 +9,65 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ratatui::layout::Rect;
 use rusqlite::{Connection, params};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum TaskPriority {
+    Low = 1,
+    #[default]
+    Medium = 2,
+    High = 3,
+    Urgent = 4,
+}
+
+impl TaskPriority {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Urgent];
+
+    pub fn from_i64(value: i64) -> Self {
+        match value {
+            1 => Self::Low,
+            3 => Self::High,
+            4 => Self::Urgent,
+            _ => Self::Medium,
+        }
+    }
+
+    pub fn as_i64(self) -> i64 {
+        self as i64
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::Urgent,
+            Self::Urgent => Self::Low,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Low => Self::Urgent,
+            Self::Medium => Self::Low,
+            Self::High => Self::Medium,
+            Self::Urgent => Self::High,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Baja",
+            Self::Medium => "Media",
+            Self::High => "Alta",
+            Self::Urgent => "Urgente",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskItem {
     pub id: i64,
     pub title: String,
     pub done: bool,
+    pub priority: TaskPriority,
     pub commit_hash: Option<String>,
     pub commit_subject: Option<String>,
     pub created_at: i64,
@@ -49,10 +104,12 @@ impl TaskFilter {
 pub enum TaskPrompt {
     NewTask {
         input: String,
+        priority: TaskPriority,
     },
     EditTask {
         id: i64,
         input: String,
+        priority: TaskPriority,
     },
     AttachCommit {
         task_id: i64,
@@ -67,6 +124,7 @@ pub struct TaskRowHit {
     pub task_id: i64,
     pub row_rect: Rect,
     pub check_rect: Rect,
+    pub priority_rect: Rect,
     pub commit_rect: Rect,
     pub delete_rect: Rect,
 }
@@ -82,6 +140,7 @@ pub struct TasksGeometry {
     pub list_area: Rect,
     pub row_hits: Vec<TaskRowHit>,
     pub commit_picker_hits: Vec<(Rect, usize)>,
+    pub prompt_priority_hits: Vec<(Rect, TaskPriority)>,
 }
 
 pub struct TasksState {
@@ -204,17 +263,17 @@ impl TasksState {
 
         let sql = match self.filter {
             TaskFilter::All => {
-                "SELECT id, title, done, commit_hash, commit_subject, created_at, completed_at
+                "SELECT id, title, done, priority, commit_hash, commit_subject, created_at, completed_at
                  FROM tasks WHERE workspace = ?1
-                 ORDER BY done ASC, id DESC"
+                 ORDER BY done ASC, priority DESC, id DESC"
             }
             TaskFilter::Pending => {
-                "SELECT id, title, done, commit_hash, commit_subject, created_at, completed_at
+                "SELECT id, title, done, priority, commit_hash, commit_subject, created_at, completed_at
                  FROM tasks WHERE workspace = ?1 AND done = 0
-                 ORDER BY id DESC"
+                 ORDER BY priority DESC, id DESC"
             }
             TaskFilter::Done => {
-                "SELECT id, title, done, commit_hash, commit_subject, created_at, completed_at
+                "SELECT id, title, done, priority, commit_hash, commit_subject, created_at, completed_at
                  FROM tasks WHERE workspace = ?1 AND done = 1
                  ORDER BY completed_at DESC, id DESC"
             }
@@ -224,14 +283,16 @@ impl TasksState {
         if let Ok(mut stmt) = conn.prepare(sql)
             && let Ok(rows) = stmt.query_map(params![&self.workspace], |row| {
                 let done_int: i64 = row.get(2)?;
+                let prio_int: i64 = row.get(3)?;
                 Ok(TaskItem {
                     id: row.get(0)?,
                     title: row.get(1)?,
                     done: done_int != 0,
-                    commit_hash: row.get(3)?,
-                    commit_subject: row.get(4)?,
-                    created_at: row.get(5)?,
-                    completed_at: row.get(6)?,
+                    priority: TaskPriority::from_i64(prio_int),
+                    commit_hash: row.get(4)?,
+                    commit_subject: row.get(5)?,
+                    created_at: row.get(6)?,
+                    completed_at: row.get(7)?,
                 })
             })
         {
@@ -246,7 +307,16 @@ impl TasksState {
         }
     }
 
+    #[cfg(test)]
     pub fn add_task(&mut self, title: &str) -> Result<i64, String> {
+        self.add_task_with_priority(title, TaskPriority::Medium)
+    }
+
+    pub fn add_task_with_priority(
+        &mut self,
+        title: &str,
+        priority: TaskPriority,
+    ) -> Result<i64, String> {
         let trimmed = title.trim();
         if trimmed.is_empty() {
             return Err("Task title cannot be empty".to_string());
@@ -257,8 +327,8 @@ impl TasksState {
             .ok_or_else(|| "Task storage unavailable".to_string())?;
         let now = now_unix();
         conn.execute(
-            "INSERT INTO tasks (workspace, title, done, created_at) VALUES (?1, ?2, 0, ?3)",
-            params![&self.workspace, trimmed, now],
+            "INSERT INTO tasks (workspace, title, done, priority, created_at) VALUES (?1, ?2, 0, ?3, ?4)",
+            params![&self.workspace, trimmed, priority.as_i64(), now],
         )
         .map_err(|e| format!("failed to insert task: {e}"))?;
         let id = conn.last_insert_rowid();
@@ -269,7 +339,12 @@ impl TasksState {
         Ok(id)
     }
 
-    pub fn rename_task(&mut self, id: i64, title: &str) -> Result<(), String> {
+    pub fn update_task(
+        &mut self,
+        id: i64,
+        title: &str,
+        priority: TaskPriority,
+    ) -> Result<(), String> {
         let trimmed = title.trim();
         if trimmed.is_empty() {
             return Err("Task title cannot be empty".to_string());
@@ -279,12 +354,59 @@ impl TasksState {
             .as_ref()
             .ok_or_else(|| "Task storage unavailable".to_string())?;
         conn.execute(
-            "UPDATE tasks SET title = ?1 WHERE id = ?2 AND workspace = ?3",
-            params![trimmed, id, &self.workspace],
+            "UPDATE tasks SET title = ?1, priority = ?2 WHERE id = ?3 AND workspace = ?4",
+            params![trimmed, priority.as_i64(), id, &self.workspace],
         )
         .map_err(|e| format!("failed to update task: {e}"))?;
         self.reload();
         Ok(())
+    }
+
+    pub fn set_priority(&mut self, id: i64, priority: TaskPriority) -> Result<(), String> {
+        let conn = self
+            .conn
+            .as_ref()
+            .ok_or_else(|| "Task storage unavailable".to_string())?;
+        conn.execute(
+            "UPDATE tasks SET priority = ?1 WHERE id = ?2 AND workspace = ?3",
+            params![priority.as_i64(), id, &self.workspace],
+        )
+        .map_err(|e| format!("failed to update priority: {e}"))?;
+        self.reload();
+        if let Some(pos) = self.items.iter().position(|t| t.id == id) {
+            self.selected = pos;
+        }
+        Ok(())
+    }
+
+    pub fn cycle_priority(&mut self, id: i64) -> Result<TaskPriority, String> {
+        let current = {
+            let conn = self
+                .conn
+                .as_ref()
+                .ok_or_else(|| "Task storage unavailable".to_string())?;
+            let prio_int: i64 = conn
+                .query_row(
+                    "SELECT priority FROM tasks WHERE id = ?1 AND workspace = ?2",
+                    params![id, &self.workspace],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("task not found: {e}"))?;
+            TaskPriority::from_i64(prio_int)
+        };
+        let next = current.next();
+        self.set_priority(id, next)?;
+        Ok(next)
+    }
+
+    #[cfg(test)]
+    pub fn rename_task(&mut self, id: i64, title: &str) -> Result<(), String> {
+        let priority = self
+            .items
+            .iter()
+            .find(|t| t.id == id)
+            .map_or(TaskPriority::Medium, |t| t.priority);
+        self.update_task(id, title, priority)
     }
 
     pub fn toggle_done(&mut self, id: i64) -> Result<bool, String> {
@@ -398,6 +520,7 @@ impl TasksState {
     pub fn start_new_task(&mut self) {
         self.prompt = Some(TaskPrompt::NewTask {
             input: String::new(),
+            priority: TaskPriority::Medium,
         });
     }
 
@@ -406,6 +529,7 @@ impl TasksState {
             self.prompt = Some(TaskPrompt::EditTask {
                 id: task.id,
                 input: task.title.clone(),
+                priority: task.priority,
             });
         }
     }
@@ -448,13 +572,34 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             workspace TEXT NOT NULL,
             title TEXT NOT NULL,
             done INTEGER NOT NULL DEFAULT 0,
+            priority INTEGER NOT NULL DEFAULT 2,
             commit_hash TEXT,
             commit_subject TEXT,
             created_at INTEGER NOT NULL,
             completed_at INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks(workspace, done, id);",
-    )
+    )?;
+    let has_priority = {
+        let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+        let mut rows = stmt.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "priority" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_priority {
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 2",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn workspace_key(path: &Path) -> String {
@@ -562,6 +707,75 @@ mod tests {
         reopened.reload();
         reopened.delete_task(id1).expect("delete");
         assert_eq!(reopened.total_count, 1);
+
+        // Verify priority persistence and ordering (Urgent -> High -> Medium -> Low).
+        reopened
+            .add_task_with_priority("Low task", TaskPriority::Low)
+            .expect("add low");
+        reopened
+            .add_task_with_priority("Urgent task", TaskPriority::Urgent)
+            .expect("add urgent");
+        reopened
+            .add_task_with_priority("High task", TaskPriority::High)
+            .expect("add high");
+        drop(reopened);
+
+        let mut sorted = TasksState::open(&db_path, &ws_a);
+        sorted.filter = TaskFilter::Pending;
+        sorted.reload();
+        let prios: Vec<TaskPriority> = sorted.items.iter().map(|t| t.priority).collect();
+        assert_eq!(
+            prios,
+            vec![
+                TaskPriority::Urgent,
+                TaskPriority::High,
+                TaskPriority::Medium,
+                TaskPriority::Low,
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_tasks_table_without_priority_column() {
+        let dir = std::env::temp_dir().join(format!(
+            "nimodo_tasks_migration_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("legacy.db");
+        let ws = dir.join("repo");
+        fs::create_dir_all(&ws).expect("ws");
+
+        {
+            let conn = Connection::open(&db_path).expect("open legacy");
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    done INTEGER NOT NULL DEFAULT 0,
+                    commit_hash TEXT,
+                    commit_subject TEXT,
+                    created_at INTEGER NOT NULL,
+                    completed_at INTEGER
+                );",
+            )
+            .expect("create legacy table");
+            conn.execute(
+                "INSERT INTO tasks (workspace, title, done, created_at) VALUES (?1, ?2, 0, 123)",
+                params![workspace_key(&ws), "Legacy task"],
+            )
+            .expect("insert legacy row");
+        }
+
+        let store = TasksState::open(&db_path, &ws);
+        assert_eq!(store.items.len(), 1);
+        assert_eq!(store.items[0].title, "Legacy task");
+        assert_eq!(store.items[0].priority, TaskPriority::Medium);
+        assert!(store.last_error.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
