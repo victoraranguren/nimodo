@@ -826,12 +826,12 @@ impl App {
             && let Some(prompt) = &mut self.tasks.prompt
         {
             match prompt {
-                TaskPrompt::NewTask { input, .. } | TaskPrompt::EditTask { input, .. } => {
+                TaskPrompt::NewTask { .. } | TaskPrompt::EditTask { .. } => {
                     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-                    input.push_str(normalized.trim_end_matches('\n'));
+                    prompt.insert_str(normalized.trim_end_matches('\n'));
                 }
-                TaskPrompt::AttachCommit { manual_input, .. } => {
-                    manual_input.push_str(single);
+                TaskPrompt::AttachCommit { .. } => {
+                    prompt.insert_str(single);
                 }
             }
             return;
@@ -1711,6 +1711,7 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let wrap_w = self.tasks.geometry.prompt_inner_width.max(1);
         match key.code {
             KeyCode::Esc => {
                 self.tasks.prompt = None;
@@ -1731,45 +1732,77 @@ impl App {
                     *priority = priority.prev();
                 }
             }
-            KeyCode::Up => {
-                if let Some(TaskPrompt::AttachCommit { selected, .. }) = &mut self.tasks.prompt
-                    && *selected > 0
-                {
-                    *selected -= 1;
+            KeyCode::Left => {
+                if let Some(prompt) = &mut self.tasks.prompt {
+                    if ctrl {
+                        prompt.move_word_left();
+                    } else {
+                        prompt.move_left();
+                    }
                 }
             }
-            KeyCode::Down => {
-                if let Some(TaskPrompt::AttachCommit {
+            KeyCode::Right => {
+                if let Some(prompt) = &mut self.tasks.prompt {
+                    if ctrl {
+                        prompt.move_word_right();
+                    } else {
+                        prompt.move_right();
+                    }
+                }
+            }
+            KeyCode::Up => match &mut self.tasks.prompt {
+                Some(TaskPrompt::AttachCommit { selected, .. }) => {
+                    if *selected > 0 {
+                        *selected -= 1;
+                    }
+                }
+                Some(prompt) => prompt.move_up(wrap_w),
+                None => {}
+            },
+            KeyCode::Down => match &mut self.tasks.prompt {
+                Some(TaskPrompt::AttachCommit {
                     selected, commits, ..
-                }) = &mut self.tasks.prompt
-                    && *selected + 1 < commits.len()
-                {
-                    *selected += 1;
+                }) => {
+                    if *selected + 1 < commits.len() {
+                        *selected += 1;
+                    }
+                }
+                Some(prompt) => prompt.move_down(wrap_w),
+                None => {}
+            },
+            KeyCode::Home => {
+                if let Some(prompt) = &mut self.tasks.prompt {
+                    prompt.move_home(wrap_w, ctrl);
+                }
+            }
+            KeyCode::End => {
+                if let Some(prompt) = &mut self.tasks.prompt {
+                    prompt.move_end(wrap_w, ctrl);
                 }
             }
             KeyCode::Enter => {
                 if (ctrl || shift || alt)
-                    && let Some(
-                        TaskPrompt::NewTask { input, .. } | TaskPrompt::EditTask { input, .. },
-                    ) = &mut self.tasks.prompt
+                    && let Some(prompt @ (TaskPrompt::NewTask { .. } | TaskPrompt::EditTask { .. })) =
+                        &mut self.tasks.prompt
                 {
-                    input.push('\n');
+                    prompt.insert_char('\n');
                     return;
                 }
                 let Some(prompt) = self.tasks.prompt.take() else {
                     return;
                 };
                 match prompt {
-                    TaskPrompt::NewTask { input, priority } => {
-                        match self.tasks.add_task_with_priority(&input, priority) {
-                            Ok(_) => self.status.notify("Task added ✓", ToastKind::Success),
-                            Err(e) => self.status.notify(e, ToastKind::Warning),
-                        }
-                    }
+                    TaskPrompt::NewTask {
+                        input, priority, ..
+                    } => match self.tasks.add_task_with_priority(&input, priority) {
+                        Ok(_) => self.status.notify("Task added ✓", ToastKind::Success),
+                        Err(e) => self.status.notify(e, ToastKind::Warning),
+                    },
                     TaskPrompt::EditTask {
                         id,
                         input,
                         priority,
+                        ..
                     } => match self.tasks.update_task(id, &input, priority) {
                         Ok(()) => self.status.notify("Task updated ✓", ToastKind::Success),
                         Err(e) => self.status.notify(e, ToastKind::Warning),
@@ -1796,31 +1829,27 @@ impl App {
                 }
             }
             KeyCode::Char('j' | 'J') if ctrl && !alt => {
-                if let Some(
-                    TaskPrompt::NewTask { input, .. } | TaskPrompt::EditTask { input, .. },
-                ) = &mut self.tasks.prompt
+                if let Some(prompt @ (TaskPrompt::NewTask { .. } | TaskPrompt::EditTask { .. })) =
+                    &mut self.tasks.prompt
                 {
-                    input.push('\n');
+                    prompt.insert_char('\n');
                 }
             }
-            KeyCode::Backspace => match &mut self.tasks.prompt {
-                Some(TaskPrompt::NewTask { input, .. } | TaskPrompt::EditTask { input, .. }) => {
-                    input.pop();
+            KeyCode::Backspace => {
+                if let Some(prompt) = &mut self.tasks.prompt {
+                    prompt.backspace();
                 }
-                Some(TaskPrompt::AttachCommit { manual_input, .. }) => {
-                    manual_input.pop();
+            }
+            KeyCode::Delete => {
+                if let Some(prompt) = &mut self.tasks.prompt {
+                    prompt.delete_forward();
                 }
-                None => {}
-            },
-            KeyCode::Char(c) if !ctrl && !alt => match &mut self.tasks.prompt {
-                Some(TaskPrompt::NewTask { input, .. } | TaskPrompt::EditTask { input, .. }) => {
-                    input.push(c);
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                if let Some(prompt) = &mut self.tasks.prompt {
+                    prompt.insert_char(c);
                 }
-                Some(TaskPrompt::AttachCommit { manual_input, .. }) => {
-                    manual_input.push(c);
-                }
-                None => {}
-            },
+            }
             _ => {}
         }
     }
@@ -2331,6 +2360,20 @@ impl App {
                             }
                             return;
                         }
+                    }
+                    let prompt_rect = self.tasks.geometry.prompt_text_area;
+                    if contains_point(prompt_rect, col, row)
+                        && let Some(
+                            prompt @ (TaskPrompt::NewTask { .. } | TaskPrompt::EditTask { .. }),
+                        ) = &mut self.tasks.prompt
+                    {
+                        self.focus = Focus::Tasks;
+                        let rel_row =
+                            self.tasks.geometry.prompt_scroll + (row - prompt_rect.y) as usize;
+                        let rel_col = (col - prompt_rect.x) as usize;
+                        let wrap_w = self.tasks.geometry.prompt_inner_width.max(1);
+                        prompt.set_cursor_at_visual(wrap_w, rel_row, rel_col);
+                        return;
                     }
                     for &(hit_rect, idx) in &self.tasks.geometry.commit_picker_hits.clone() {
                         if contains_point(hit_rect, col, row) {
@@ -6739,6 +6782,119 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         }));
         assert_eq!(app.tasks.items[0].priority, TaskPriority::Low);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tasks_prompt_arrow_keys_edit_middle_and_multiline() {
+        let dir =
+            std::env::temp_dir().join(format!("nimodo_tasks_arrows_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut app = App::new(
+            dir.clone(),
+            None,
+            Some(ThemeId::TokyoNight),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.config.lint_on_save = false;
+        app.config.git_blame = false;
+        app.explorer.set_width(36);
+        app.dispatch(Action::ToggleTasks);
+        assert_eq!(app.focus, Focus::Tasks);
+
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).expect("backend");
+
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        )));
+        for ch in "Hola mundo".chars() {
+            app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        terminal.draw(|f| app.render(f)).expect("render end");
+        let end_pos = terminal.get_cursor_position().expect("cursor pos end");
+
+        for _ in 0..5 {
+            app.handle_event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
+        }
+        terminal.draw(|f| app.render(f)).expect("render mid");
+        let mid_pos = terminal.get_cursor_position().expect("cursor pos mid");
+        assert!(
+            mid_pos.x < end_pos.x,
+            "expected cursor to move left ({mid_pos:?} vs {end_pos:?})"
+        );
+        assert_eq!(mid_pos.y, end_pos.y);
+
+        for ch in "gran ".chars() {
+            app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        if let Some(TaskPrompt::NewTask { input, .. }) = &app.tasks.prompt {
+            assert_eq!(input, "Hola gran mundo");
+        } else {
+            panic!("expected NewTask prompt");
+        }
+
+        // Delete removes 'm' right under the cursor.
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Delete,
+            KeyModifiers::NONE,
+        )));
+        if let Some(TaskPrompt::NewTask { input, .. }) = &app.tasks.prompt {
+            assert_eq!(input, "Hola gran undo");
+        } else {
+            panic!("expected NewTask prompt");
+        }
+
+        // Jump to end, insert newline, type line 2, move Up + Home, prepend "- ".
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::CONTROL,
+        )));
+        for ch in "linea 2".chars() {
+            app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        terminal.draw(|f| app.render(f)).expect("render line 2");
+        let line2_pos = terminal.get_cursor_position().expect("cursor line 2");
+
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
+        terminal.draw(|f| app.render(f)).expect("render line 1");
+        let line1_pos = terminal.get_cursor_position().expect("cursor line 1");
+        assert_eq!(line1_pos.y + 1, line2_pos.y);
+
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)));
+        for ch in "- ".chars() {
+            app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        if let Some(TaskPrompt::NewTask { input, .. }) = &app.tasks.prompt {
+            assert_eq!(input, "- Hola gran undo\nlinea 2");
+        } else {
+            panic!("expected NewTask prompt");
+        }
+
+        // Save with Enter and verify final stored text.
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(app.tasks.items[0].title, "- Hola gran undo\nlinea 2");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
