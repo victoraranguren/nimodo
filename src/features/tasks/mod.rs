@@ -118,7 +118,10 @@ impl TasksState {
                 }
             },
             None => {
-                last_error = Some(format!("failed to open SQLite DB {}", db_path.display()));
+                last_error = Some(format!(
+                    "failed to open local tasks database {}",
+                    db_path.display()
+                ));
                 None
             }
         };
@@ -152,7 +155,7 @@ impl TasksState {
                 }
             },
             None => {
-                last_error = Some("failed to open in-memory SQLite DB".to_string());
+                last_error = Some("failed to open in-memory tasks database".to_string());
                 None
             }
         };
@@ -251,7 +254,7 @@ impl TasksState {
         let conn = self
             .conn
             .as_ref()
-            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+            .ok_or_else(|| "Task storage unavailable".to_string())?;
         let now = now_unix();
         conn.execute(
             "INSERT INTO tasks (workspace, title, done, created_at) VALUES (?1, ?2, 0, ?3)",
@@ -274,7 +277,7 @@ impl TasksState {
         let conn = self
             .conn
             .as_ref()
-            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+            .ok_or_else(|| "Task storage unavailable".to_string())?;
         conn.execute(
             "UPDATE tasks SET title = ?1 WHERE id = ?2 AND workspace = ?3",
             params![trimmed, id, &self.workspace],
@@ -288,7 +291,7 @@ impl TasksState {
         let conn = self
             .conn
             .as_ref()
-            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+            .ok_or_else(|| "Task storage unavailable".to_string())?;
         let current: i64 = conn
             .query_row(
                 "SELECT done FROM tasks WHERE id = ?1 AND workspace = ?2",
@@ -321,7 +324,7 @@ impl TasksState {
         let conn = self
             .conn
             .as_ref()
-            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+            .ok_or_else(|| "Task storage unavailable".to_string())?;
         conn.execute(
             "UPDATE tasks SET commit_hash = ?1, commit_subject = ?2 WHERE id = ?3 AND workspace = ?4",
             params![clean_hash, subj_opt, id, &self.workspace],
@@ -335,7 +338,7 @@ impl TasksState {
         let conn = self
             .conn
             .as_ref()
-            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+            .ok_or_else(|| "Task storage unavailable".to_string())?;
         conn.execute(
             "UPDATE tasks SET commit_hash = NULL, commit_subject = NULL WHERE id = ?1 AND workspace = ?2",
             params![id, &self.workspace],
@@ -349,7 +352,7 @@ impl TasksState {
         let conn = self
             .conn
             .as_ref()
-            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+            .ok_or_else(|| "Task storage unavailable".to_string())?;
         conn.execute(
             "DELETE FROM tasks WHERE id = ?1 AND workspace = ?2",
             params![id, &self.workspace],

@@ -175,7 +175,7 @@ impl CommandPaletteState {
             cmd("File", "Save Current File", "Ctrl+S", Action::Save),
             cmd(
                 "Tasks",
-                "Toggle Focus Tasks Panel (SQLite)",
+                "Toggle Tasks Panel",
                 "Ctrl+Shift+T",
                 Action::ToggleTasks,
             ),

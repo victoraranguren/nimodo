@@ -102,7 +102,7 @@ pub fn render_tasks_sidebar(
                 Style::default().fg(theme.fg_dim),
             )),
             Line::from(Span::styled(
-                " Stored locally in SQLite.",
+                " Saved locally for this project.",
                 Style::default().fg(theme.fg_dim),
             )),
         ])
@@ -413,7 +413,7 @@ fn render_tasks_toolbar(frame: &mut Frame, area: Rect, tasks: &mut TasksState, t
 
 fn render_progress_bar(frame: &mut Frame, area: Rect, tasks: &TasksState, theme: &Theme) {
     if let Some(err) = &tasks.last_error {
-        let clipped = truncate_text(&format!(" SQLite error: {err}"), area.width as usize);
+        let clipped = truncate_text(&format!(" Storage error: {err}"), area.width as usize);
         frame.render_widget(
             Paragraph::new(Span::styled(
                 clipped,
@@ -437,7 +437,7 @@ fn render_progress_bar(frame: &mut Frame, area: Rect, tasks: &TasksState, theme:
         let left = tasks.pending_count();
         format!(" {bar} {pct}% · {left} left")
     } else {
-        " Stay focused · SQLite local".to_string()
+        " Stay focused · 0 tasks".to_string()
     };
     let clipped = truncate_text(&text, area.width as usize);
     frame.render_widget(

@@ -43,7 +43,7 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         keys: "Ctrl+Shift+T",
-        label: "Toggle Focus Tasks Sidebar (SQLite)",
+        label: "Toggle Tasks Sidebar",
         category: "Tasks",
     },
     ShortcutEntry {
