@@ -149,6 +149,8 @@ nimodo audit . --ci
 | `Ctrl+Shift+M` / `F6` | Toggle `PROBLEMS` Panel / Run Linters Manually |
 | `Alt+B` / `Ctrl+Shift+B` | Toggle Blockchain Mode / Open Web3 Security & Rent/Slot Inspector |
 | `Ctrl+B` / `Alt+Shift+←/→` | Toggle Explorer Sidebar / Resize Sidebar Width (or drag border) |
+| `Ctrl+Shift+T` | Toggle Local SQLite Focus & Tasks Sidebar (check off, strikethrough, attach git commits) |
+| `Alt+Shift+F` | Format Document (Biome / Prettier / `rustfmt`) |
 | `Ctrl+Scroll` / `Ctrl+=`/`-`/`0` | Independent Editor & Terminal Zoom (live Alacritty & Kitty IPC) |
 | `Ctrl+\`` / `Ctrl+J` | Toggle Integrated Multi-Session Terminal (`Esc` clears selection / returns to editor) |
 | `Alt+N` / `F2` / `Alt+↑↓` | New Terminal / Rename Alias Inline / Switch Session (in Terminal) |

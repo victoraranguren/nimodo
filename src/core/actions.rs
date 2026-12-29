@@ -56,6 +56,7 @@ pub enum Action {
 
     // Workbench views & modals
     ToggleSidebar,
+    ToggleTasks,
     WidenSidebar,
     NarrowSidebar,
     FocusExplorer,
@@ -65,6 +66,15 @@ pub enum Action {
     RenameTerminal,
     ToggleProblems,
     RunLinter,
+    FormatDocument,
+    ToggleFormatOnSave,
+    ExpoStart,
+    ExpoStartClear,
+    ExpoRunAndroid,
+    ExpoRunIos,
+    ExpoStartWeb,
+    ExpoDoctor,
+    ExpoRouteMap,
     TriggerCompletion,
     ShowHover,
     GoToDefinition,

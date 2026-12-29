@@ -183,6 +183,10 @@ pub fn activity_explorer_icon(mode: IconMode) -> &'static str {
     pick(mode, "\u{f07b}", "▤", "EX")
 }
 
+pub fn activity_tasks_icon(mode: IconMode) -> &'static str {
+    pick(mode, "\u{f046}", "☑", "TK")
+}
+
 pub fn activity_search_icon(mode: IconMode) -> &'static str {
     pick(mode, "\u{f422}", "⌕", "SR")
 }

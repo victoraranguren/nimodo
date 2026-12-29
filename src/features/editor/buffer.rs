@@ -1439,6 +1439,11 @@ impl Document {
         self.apply_edit(s, e, replacement, false);
     }
 
+    pub fn replace_all_text(&mut self, replacement: &str) {
+        let end = self.rope.len_chars();
+        self.apply_edit(0, end, replacement, false);
+    }
+
     fn line_end_char_exclusive(&self, line: usize) -> usize {
         self.rope.line_to_char(line) + self.line_len(line)
     }

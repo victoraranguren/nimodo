@@ -190,18 +190,35 @@ impl LspManager {
             return;
         };
         let group = server_group_for_language(lang_id).to_string();
-        if self.unavailable_groups.contains(&group) {
+        let text = doc.rope.to_string();
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.open_in_group(workspace_root, &group, &canonical, lang_id, &text);
+
+        // Also attach Tailwind/NativeWind LSP to TSX/JSX/TS/JS files in Tailwind/NativeWind projects.
+        if group == "typescript" && has_tailwind_or_nativewind(workspace_root) {
+            self.open_in_group(workspace_root, "tailwind", &canonical, lang_id, &text);
+        }
+    }
+
+    fn open_in_group(
+        &mut self,
+        workspace_root: &Path,
+        group: &str,
+        canonical: &Path,
+        lang_id: &str,
+        text: &str,
+    ) {
+        if self.unavailable_groups.contains(group) {
             return;
         }
-
-        if !self.servers.contains_key(&group) {
-            let Some((bin, args)) = resolve_server_command(&group) else {
-                self.unavailable_groups.insert(group);
+        if !self.servers.contains_key(group) {
+            let Some((bin, args)) = resolve_server_command(group) else {
+                self.unavailable_groups.insert(group.to_string());
                 return;
             };
             let init_id = self.alloc_id();
             match LspServerProcess::spawn(
-                &group,
+                group,
                 bin,
                 args,
                 workspace_root,
@@ -211,34 +228,39 @@ impl LspManager {
             ) {
                 Ok(server) => {
                     server.send(build_initialize_request(init_id, workspace_root));
-                    self.servers.insert(group.clone(), server);
+                    self.servers.insert(group.to_string(), server);
                 }
                 Err(_) => {
-                    self.unavailable_groups.insert(group);
+                    self.unavailable_groups.insert(group.to_string());
                     return;
                 }
             }
         }
 
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if self.opened_docs.contains_key(&canonical) {
+        let open_key = if group == "tailwind" {
+            PathBuf::from(format!("tailwind::{}", canonical.display()))
+        } else {
+            canonical.to_path_buf()
+        };
+        if self.opened_docs.contains_key(&open_key) {
             return;
         }
-
-        let text = doc.rope.to_string();
         let version = 1i64;
-        self.opened_docs.insert(canonical.clone(), version);
+        self.opened_docs.insert(open_key, version);
 
-        if let Some(srv) = self.servers.get(&group) {
+        if let Some(srv) = self.servers.get(group) {
             if srv.initialized {
-                srv.send(build_did_open(&canonical, lang_id, version, &text));
+                srv.send(build_did_open(canonical, lang_id, version, text));
             } else {
-                self.pending_docs.entry(group).or_default().push((
-                    canonical,
-                    lang_id.to_string(),
-                    version,
-                    text,
-                ));
+                self.pending_docs
+                    .entry(group.to_string())
+                    .or_default()
+                    .push((
+                        canonical.to_path_buf(),
+                        lang_id.to_string(),
+                        version,
+                        text.to_string(),
+                    ));
             }
         }
     }
@@ -306,6 +328,16 @@ impl LspManager {
         } else {
             srv.send(build_did_change(canonical, ver_val, &doc.rope.to_string()));
         }
+
+        if group == "typescript"
+            && let Some(tw) = self.servers.get("tailwind")
+            && tw.initialized
+        {
+            let tw_key = PathBuf::from(format!("tailwind::{}", canonical.display()));
+            let tw_ver = self.opened_docs.entry(tw_key).or_insert(1);
+            *tw_ver += 1;
+            tw.send(build_did_change(canonical, *tw_ver, &doc.rope.to_string()));
+        }
     }
 
     pub fn notify_save(&mut self, doc: &mut Document) {
@@ -320,10 +352,17 @@ impl LspManager {
         if self.debounced_changes.remove(&canonical).is_some() {
             self.send_doc_changes(&canonical, doc);
         }
+        let text = doc.rope.to_string();
         if let Some(srv) = self.servers.get(group)
             && srv.initialized
         {
-            srv.send(build_did_save(&canonical, &doc.rope.to_string()));
+            srv.send(build_did_save(&canonical, &text));
+        }
+        if group == "typescript"
+            && let Some(tw) = self.servers.get("tailwind")
+            && tw.initialized
+        {
+            tw.send(build_did_save(&canonical, &text));
         }
     }
 
@@ -337,22 +376,40 @@ impl LspManager {
             self.ensure_document_opened(workspace_root, doc);
             let group = server_group_for_language(lang_id);
             let is_ready = self.servers.get(group).is_some_and(|s| s.initialized);
-            if is_ready {
+            let tw_ready = group == "typescript"
+                && self.servers.get("tailwind").is_some_and(|s| s.initialized)
+                && cursor_in_classname_attr(doc);
+            if is_ready || tw_ready {
                 let canonical = path.canonicalize().unwrap_or(path);
                 self.debounced_changes.remove(&canonical);
                 self.send_doc_changes(&canonical, doc);
-                let id = self.alloc_id();
                 let line_str = doc.line_string(doc.cursor.line);
                 let utf16_col = char_col_to_utf16(&line_str, doc.cursor.col);
-                self.pending_requests.insert(id, PendingKind::Completion);
-                if let Some(srv) = self.servers.get(group) {
-                    srv.send(build_position_request(
-                        id,
-                        "textDocument/completion",
-                        &canonical,
-                        doc.cursor.line,
-                        utf16_col,
-                    ));
+                if is_ready {
+                    let id = self.alloc_id();
+                    self.pending_requests.insert(id, PendingKind::Completion);
+                    if let Some(srv) = self.servers.get(group) {
+                        srv.send(build_position_request(
+                            id,
+                            "textDocument/completion",
+                            &canonical,
+                            doc.cursor.line,
+                            utf16_col,
+                        ));
+                    }
+                }
+                if tw_ready {
+                    let id = self.alloc_id();
+                    self.pending_requests.insert(id, PendingKind::Completion);
+                    if let Some(tw) = self.servers.get("tailwind") {
+                        tw.send(build_position_request(
+                            id,
+                            "textDocument/completion",
+                            &canonical,
+                            doc.cursor.line,
+                            utf16_col,
+                        ));
+                    }
                 }
                 // Seed popup anchor so incoming LSP items slot into the exact prefix position.
                 self.completion = Some(CompletionPopup::new(
@@ -509,9 +566,15 @@ impl LspManager {
                         items = local_buffer_completions(doc, &prefix);
                     }
                     if items.is_empty() {
-                        self.completion = None;
+                        if self.completion.as_ref().is_some_and(|p| p.items.is_empty()) {
+                            self.completion = None;
+                        }
                     } else if let Some(existing) = &mut self.completion {
-                        existing.items = items;
+                        for item in items {
+                            if !existing.items.iter().any(|e| e.label == item.label) {
+                                existing.items.push(item);
+                            }
+                        }
                         existing.selected = 0;
                         existing.scroll = 0;
                         existing.refilter();
@@ -569,6 +632,32 @@ pub fn extract_identifier_prefix(doc: &Document) -> (usize, String) {
     }
     let prefix: String = chars[start..col].iter().collect();
     (start, prefix)
+}
+
+pub fn has_tailwind_or_nativewind(workspace_root: &Path) -> bool {
+    for marker in [
+        "tailwind.config.js",
+        "tailwind.config.ts",
+        "tailwind.config.mjs",
+        "tailwind.config.cjs",
+        "global.css",
+        "src/global.css",
+        "app/global.css",
+    ] {
+        if workspace_root.join(marker).exists() {
+            return true;
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(workspace_root.join("package.json")) {
+        return raw.contains("\"tailwindcss\"") || raw.contains("\"nativewind\"");
+    }
+    false
+}
+
+fn cursor_in_classname_attr(doc: &Document) -> bool {
+    let line = doc.line_string(doc.cursor.line);
+    let before: String = line.chars().take(doc.cursor.col).collect();
+    before.contains("className=") || before.contains("class=")
 }
 
 fn local_buffer_completions(doc: &Document, prefix: &str) -> Vec<CompletionCandidate> {

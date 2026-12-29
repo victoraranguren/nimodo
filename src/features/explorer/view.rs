@@ -11,8 +11,8 @@ use crate::shared::icon_theme::VsCodeIconTheme;
 use crate::shared::icons::{
     IconMode, IconTint, activity_blockchain_icon, activity_explorer_icon, activity_extensions_icon,
     activity_help_icon, activity_palette_icon, activity_problems_icon, activity_quit_icon,
-    activity_search_icon, activity_terminal_icon, activity_theme_icon, branch_icon, chevron_icon,
-    dir_icon, file_icon,
+    activity_search_icon, activity_tasks_icon, activity_terminal_icon, activity_theme_icon,
+    branch_icon, chevron_icon, dir_icon, file_icon,
 };
 
 pub const ACTIVITY_BAR_WIDTH: u16 = 4;
@@ -23,6 +23,9 @@ pub fn render_activity_bar(
     frame: &mut Frame,
     area: Rect,
     explorer: &mut ExplorerState,
+    explorer_active: bool,
+    tasks_open: bool,
+    pending_tasks: usize,
     git_open: bool,
     git_changes: usize,
     terminal_open: bool,
@@ -45,7 +48,12 @@ pub fn render_activity_bar(
         (
             ActivityIcon::Explorer,
             activity_explorer_icon(icon_mode),
-            explorer.visible,
+            explorer_active,
+        ),
+        (
+            ActivityIcon::Tasks,
+            activity_tasks_icon(icon_mode),
+            tasks_open,
         ),
         (ActivityIcon::Search, activity_search_icon(icon_mode), false),
         (ActivityIcon::Git, branch_icon(icon_mode), git_open),
@@ -94,6 +102,8 @@ pub fn render_activity_bar(
         let indicator = if active { "▎" } else { " " };
         let fg = if active {
             theme.accent
+        } else if kind == ActivityIcon::Tasks && pending_tasks > 0 {
+            theme.git_added
         } else if kind == ActivityIcon::Git && git_changes > 0 {
             theme.git_modified
         } else {
