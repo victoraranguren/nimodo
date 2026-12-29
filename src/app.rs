@@ -4226,6 +4226,90 @@ mod tests {
     }
 
     #[test]
+    fn clicking_tab_close_x_closes_exact_clean_and_dirty_tabs() {
+        let dir =
+            std::env::temp_dir().join(format!("nimodo_tab_close_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let settings = dir.join("settings.json");
+        let extensions = dir.join("extensions.json");
+        let app_tsx = dir.join("app.tsx");
+        std::fs::write(&settings, "{}\n").expect("write settings.json");
+        std::fs::write(&extensions, "{}\n").expect("write extensions.json");
+        std::fs::write(&app_tsx, "export default function App() { return null; }\n")
+            .expect("write app.tsx");
+
+        let mut app = App::new(
+            dir.clone(),
+            None,
+            Some(ThemeId::TokyoNight),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.config.lint_on_save = false;
+        app.config.git_blame = false;
+        app.open_file(&settings, None);
+        if let Some(doc) = app.editor.active_doc_mut() {
+            doc.insert_char(' ');
+        }
+        app.open_file(&extensions, None);
+        app.open_file(&app_tsx, None);
+
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        let find_close_xs = |term: &Terminal<TestBackend>, app: &App| -> Vec<u16> {
+            let tab_bar = app.editor.geometry.tab_bar_area;
+            let max_x = app.editor.geometry.quit_button_rect.x;
+            let buf = term.backend().buffer();
+            (tab_bar.x..max_x)
+                .filter(|&x| buf[(x, tab_bar.y)].symbol() == "×")
+                .collect()
+        };
+
+        terminal.draw(|f| app.render(f)).expect("draw 3 tabs");
+        let xs = find_close_xs(&terminal, &app);
+        assert_eq!(xs.len(), 3, "expected 3 tab close glyphs, got {xs:?}");
+
+        // Click exact `×` of 2nd tab (`extensions.json`).
+        let tab_y = app.editor.geometry.tab_bar_area.y;
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: xs[1],
+            row: tab_y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let titles: Vec<_> = app.editor.docs.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, vec!["settings.json", "app.tsx"]);
+
+        // Re-render and click exact `×` of 1st dirty tab (`settings.json`).
+        terminal.draw(|f| app.render(f)).expect("draw 2 tabs");
+        let xs = find_close_xs(&terminal, &app);
+        assert_eq!(xs.len(), 2, "expected 2 tab close glyphs, got {xs:?}");
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: xs[0],
+            row: tab_y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let titles: Vec<_> = app.editor.docs.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, vec!["app.tsx"]);
+
+        // Re-render and click exact `×` of last tab (`app.tsx`).
+        terminal.draw(|f| app.render(f)).expect("draw 1 tab");
+        let xs = find_close_xs(&terminal, &app);
+        assert_eq!(xs.len(), 1, "expected 1 tab close glyph, got {xs:?}");
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: xs[0],
+            row: tab_y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.editor.docs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn theme_picker_previews_live_cancels_on_esc_and_applies_on_enter() {
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut app = App::new(

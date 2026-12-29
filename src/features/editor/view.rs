@@ -6,6 +6,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 use crate::core::theme::Theme;
 use crate::features::blockchain::InlineWeb3Lens;
@@ -261,7 +262,7 @@ fn render_tab_bar(
 
     // Reserve right corner of the tab bar for an always-accessible clickable `[× Quit]` button.
     let quit_label = " × Quit ";
-    let quit_w = quit_label.chars().count() as u16;
+    let quit_w = quit_label.width() as u16;
     let tabs_max_x = area.x.saturating_add(area.width.saturating_sub(quit_w));
 
     for (idx, doc) in editor.docs.iter().enumerate() {
@@ -286,55 +287,56 @@ fn render_tab_bar(
                 (ic.to_string(), tint.color())
             });
 
-        let dirty_mark = if doc.is_dirty() { "● " } else { "" };
-        let label = format!(
-            " {icon} {}{} ",
-            doc.title,
-            if doc.is_dirty() { " " } else { "" }
-        );
-        let close_txt = "× ";
-        let full_w =
-            (label.chars().count() + dirty_mark.chars().count() + close_txt.chars().count() + 1)
-                as u16;
+        let active_bar = if is_active { "▎" } else { " " };
+        let icon_txt = format!("{icon} ");
+        let title_txt = doc.title.clone();
+        let dirty_txt = if doc.is_dirty() { " ●" } else { "" };
+        let close_txt = " × ";
+
+        let bar_w = active_bar.width() as u16;
+        let icon_w = icon_txt.width() as u16;
+        let title_w = title_txt.width() as u16;
+        let dirty_w = dirty_txt.width() as u16;
+        let close_w = close_txt.width() as u16;
+        let full_w = bar_w + icon_w + title_w + dirty_w + close_w;
 
         if cursor_x.saturating_add(full_w) > tabs_max_x {
             break;
         }
 
         let full_rect = Rect::new(cursor_x, area.y, full_w, 1);
-        let close_x = cursor_x + full_w.saturating_sub(3);
-        let close_rect = Rect::new(close_x, area.y, 2, 1);
+        let close_x = cursor_x + bar_w + icon_w + title_w + dirty_w;
+        let close_rect = Rect::new(close_x, area.y, close_w, 1);
         editor.geometry.tab_hits.push(TabHit {
             tab_index: idx,
             full_rect,
             close_rect,
         });
 
-        let active_bar = if is_active { "▎" } else { " " };
         spans.push(Span::styled(
             active_bar,
             Style::default().fg(theme.accent).bg(bg),
         ));
         spans.push(Span::styled(
-            format!("{icon} "),
+            icon_txt,
             Style::default().fg(icon_color).bg(bg),
         ));
         spans.push(Span::styled(
-            doc.title.clone(),
+            title_txt,
             Style::default().fg(fg).bg(bg).add_modifier(if is_active {
                 Modifier::BOLD
             } else {
                 Modifier::empty()
             }),
         ));
-        if doc.is_dirty() {
+        if !dirty_txt.is_empty() {
             spans.push(Span::styled(
-                " ●",
+                dirty_txt,
                 Style::default().fg(theme.git_modified).bg(bg),
             ));
         }
         spans.push(Span::styled(
-            " × ",
+            close_txt,
             Style::default().fg(theme.fg_dim).bg(bg),
         ));
 
