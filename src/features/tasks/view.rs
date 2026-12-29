@@ -424,12 +424,11 @@ fn render_progress_bar(frame: &mut Frame, area: Rect, tasks: &TasksState, theme:
         );
         return;
     }
-    let text = if tasks.total_count == 0 {
-        " Stay focused · SQLite local".to_string()
-    } else {
-        let pct = (tasks.done_count * 100) / tasks.total_count;
+    let text = if let Some(pct) = (tasks.done_count * 100).checked_div(tasks.total_count) {
         let bar_w = (area.width as usize).saturating_sub(14).clamp(4, 12);
-        let filled = (tasks.done_count * bar_w) / tasks.total_count;
+        let filled = (tasks.done_count * bar_w)
+            .checked_div(tasks.total_count)
+            .unwrap_or(0);
         let bar = format!(
             "{}{}",
             "━".repeat(filled),
@@ -437,6 +436,8 @@ fn render_progress_bar(frame: &mut Frame, area: Rect, tasks: &TasksState, theme:
         );
         let left = tasks.pending_count();
         format!(" {bar} {pct}% · {left} left")
+    } else {
+        " Stay focused · SQLite local".to_string()
     };
     let clipped = truncate_text(&text, area.width as usize);
     frame.render_widget(
