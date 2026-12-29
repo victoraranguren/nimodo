@@ -749,7 +749,7 @@ fn render_layouts_only(
                 .add_modifier(Modifier::BOLD),
         )));
         let mut sorted: Vec<_> = state.gas_reports.values().collect();
-        sorted.sort_by(|a, b| b.avg_gas.cmp(&a.avg_gas));
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.avg_gas));
         for g in sorted.into_iter().take(12) {
             layout_lines.push(Line::from(Span::styled(
                 format!(

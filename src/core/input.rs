@@ -79,7 +79,7 @@ mod platform {
                     return Ok(Some(ev));
                 }
 
-                let wait = if self.buf == [b'\x1B'] {
+                let wait = if self.buf == *b"\x1B" {
                     let esc_wait = Duration::from_millis(ESC_TIMEOUT_MS);
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
@@ -108,7 +108,7 @@ mod platform {
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                         Err(err) => return Err(err),
                     }
-                } else if self.buf == [b'\x1B'] {
+                } else if self.buf == *b"\x1B" {
                     self.buf.clear();
                     return Ok(Some(AppEvent::Crossterm(Event::Key(KeyCode::Esc.into()))));
                 } else if Instant::now() >= deadline {
