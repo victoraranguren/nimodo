@@ -7,7 +7,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::core::theme::Theme;
 use crate::features::tasks::markdown::render_markdown_lines;
-use crate::features::tasks::{TaskPriority, TaskPrompt, TaskRowHit, TasksState};
+use crate::features::tasks::{
+    TaskPriority, TaskPrompt, TaskRowHit, TasksState, cursor_visual_pos, layout_prompt_lines,
+};
 use crate::shared::icons::{IconMode, branch_icon};
 
 /// Renders the local Focus & Tasks vertical sidebar panel with Markdown cards and priorities.
@@ -31,6 +33,8 @@ pub fn render_tasks_sidebar(
     tasks.geometry.row_hits.clear();
     tasks.geometry.commit_picker_hits.clear();
     tasks.geometry.prompt_priority_hits.clear();
+    tasks.geometry.prompt_text_area = Rect::default();
+    tasks.geometry.prompt_scroll = 0;
 
     let border_color = if resizing_border {
         theme.accent_secondary
@@ -56,9 +60,10 @@ pub fn render_tasks_sidebar(
     frame.render_widget(block, area);
 
     let prompt_inner_w = inner.width.saturating_sub(2).max(1) as usize;
+    tasks.geometry.prompt_inner_width = prompt_inner_w;
     let prompt_lines = match &tasks.prompt {
         Some(TaskPrompt::NewTask { input, .. } | TaskPrompt::EditTask { input, .. }) => {
-            Some(wrap_prompt_lines(input, prompt_inner_w))
+            Some(layout_prompt_lines(input, prompt_inner_w))
         }
         _ => None,
     };
@@ -403,14 +408,31 @@ pub fn render_tasks_sidebar(
                         pinner.width,
                         pinner.height.saturating_sub(1),
                     );
+                    let (raw_input, raw_cursor) = match prompt {
+                        TaskPrompt::NewTask { input, cursor, .. }
+                        | TaskPrompt::EditTask { input, cursor, .. } => (input.as_str(), *cursor),
+                        TaskPrompt::AttachCommit { .. } => ("", 0),
+                    };
                     let all_lines = prompt_lines.as_deref().unwrap_or(&[]);
+                    let (cur_row, cur_col_w) = cursor_visual_pos(all_lines, raw_input, raw_cursor);
                     let max_show = text_area.height as usize;
-                    let skip = all_lines.len().saturating_sub(max_show);
-                    let shown: Vec<&String> = all_lines.iter().skip(skip).collect();
-                    let rendered: Vec<Line> = shown
+                    let max_skip = all_lines.len().saturating_sub(max_show);
+                    let mut skip = tasks.geometry.prompt_scroll.min(max_skip);
+                    if cur_row < skip {
+                        skip = cur_row;
+                    } else if max_show > 0 && cur_row >= skip + max_show {
+                        skip = cur_row + 1 - max_show;
+                    }
+                    skip = skip.min(max_skip);
+                    tasks.geometry.prompt_text_area = text_area;
+                    tasks.geometry.prompt_scroll = skip;
+
+                    let rendered: Vec<Line> = all_lines
                         .iter()
+                        .skip(skip)
+                        .take(max_show)
                         .map(|l| {
-                            Line::from(Span::styled(l.as_str(), Style::default().fg(theme.fg)))
+                            Line::from(Span::styled(l.text.as_str(), Style::default().fg(theme.fg)))
                         })
                         .collect();
                     frame.render_widget(
@@ -418,12 +440,12 @@ pub fn render_tasks_sidebar(
                             .style(Style::default().fg(theme.fg).bg(theme.bg_modal)),
                         text_area,
                     );
-                    if let Some(last) = shown.last() {
-                        let cx = text_area.x
-                            + (last.width() as u16).min(text_area.width.saturating_sub(1));
-                        let cy = text_area.y + (shown.len().saturating_sub(1) as u16);
-                        cursor = Some((cx, cy));
-                    }
+                    let cx =
+                        text_area.x + (cur_col_w as u16).min(text_area.width.saturating_sub(1));
+                    let cy = text_area.y
+                        + (cur_row.saturating_sub(skip) as u16)
+                            .min(text_area.height.saturating_sub(1));
+                    cursor = Some((cx, cy));
                 }
             }
             TaskPrompt::AttachCommit {
@@ -702,67 +724,12 @@ fn render_progress_bar(frame: &mut Frame, area: Rect, tasks: &TasksState, theme:
     );
 }
 
+#[cfg(test)]
 fn wrap_prompt_lines(text: &str, max_width: usize) -> Vec<String> {
-    let w = max_width.max(1);
-    let mut lines = wrap_lines(text, w);
-    if let Some(last) = lines.last()
-        && last.width() >= w
-    {
-        lines.push(String::new());
-    }
-    lines
-}
-
-fn wrap_lines(text: &str, max_width: usize) -> Vec<String> {
-    let w = max_width.max(1);
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut cur_w = 0usize;
-    let mut last_space_byte: Option<usize> = None;
-
-    for ch in text.chars() {
-        if ch == '\n' {
-            lines.push(std::mem::take(&mut current));
-            cur_w = 0;
-            last_space_byte = None;
-            continue;
-        }
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if cur_w + cw > w && !current.is_empty() {
-            if let Some(sp) = last_space_byte {
-                let tail = current[sp..].trim_start().to_string();
-                let head = current[..sp].trim_end().to_string();
-                lines.push(head);
-                cur_w = tail.width();
-                current = tail;
-                last_space_byte = None;
-                if ch == ' ' && current.is_empty() {
-                    continue;
-                }
-            } else {
-                lines.push(std::mem::take(&mut current));
-                cur_w = 0;
-                last_space_byte = None;
-                if ch == ' ' {
-                    continue;
-                }
-            }
-        }
-        if ch == ' ' {
-            last_space_byte = Some(current.len());
-        }
-        current.push(ch);
-        cur_w += cw;
-    }
-
-    lines.push(current);
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
+    layout_prompt_lines(text, max_width)
+        .into_iter()
+        .map(|l| l.text)
+        .collect()
 }
 
 fn truncate_text(s: &str, max_width: usize) -> String {
@@ -823,8 +790,10 @@ mod tests {
         };
 
         let mut tasks = TasksState::open_in_memory(Path::new("/tmp/nimodo_wrap_test"));
+        let short_text = "Short".to_string();
         tasks.prompt = Some(TaskPrompt::NewTask {
-            input: "Short".to_string(),
+            cursor: short_text.len(),
+            input: short_text,
             priority: TaskPriority::Medium,
         });
         let mut short_cursor = None;
@@ -857,8 +826,11 @@ mod tests {
             "expected save/newline hint below prompt:\n{buf_text}"
         );
 
+        let long_text =
+            "Hacer commit de la estructura inicial y revisar todos los estilos".to_string();
         tasks.prompt = Some(TaskPrompt::NewTask {
-            input: "Hacer commit de la estructura inicial y revisar todos los estilos".to_string(),
+            cursor: long_text.len(),
+            input: long_text,
             priority: TaskPriority::Medium,
         });
         let mut long_cursor = None;

@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::layout::Rect;
 use rusqlite::{Connection, params};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum TaskPriority {
@@ -100,15 +101,24 @@ impl TaskFilter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptLine {
+    pub text: String,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum TaskPrompt {
     NewTask {
         input: String,
+        cursor: usize,
         priority: TaskPriority,
     },
     EditTask {
         id: i64,
         input: String,
+        cursor: usize,
         priority: TaskPriority,
     },
     AttachCommit {
@@ -117,6 +127,341 @@ pub enum TaskPrompt {
         selected: usize,
         manual_input: String,
     },
+}
+
+impl TaskPrompt {
+    pub fn insert_char(&mut self, ch: char) {
+        match self {
+            Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } => {
+                let pos = clamp_char_boundary(input, *cursor);
+                input.insert(pos, ch);
+                *cursor = pos + ch.len_utf8();
+            }
+            Self::AttachCommit { manual_input, .. } => {
+                manual_input.push(ch);
+            }
+        }
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        match self {
+            Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } => {
+                let pos = clamp_char_boundary(input, *cursor);
+                input.insert_str(pos, s);
+                *cursor = pos + s.len();
+            }
+            Self::AttachCommit { manual_input, .. } => {
+                manual_input.push_str(s);
+            }
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        match self {
+            Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } => {
+                let pos = clamp_char_boundary(input, *cursor);
+                if pos == 0 {
+                    *cursor = 0;
+                    return;
+                }
+                if let Some((prev, _)) = input[..pos].char_indices().next_back() {
+                    input.drain(prev..pos);
+                    *cursor = prev;
+                }
+            }
+            Self::AttachCommit { manual_input, .. } => {
+                manual_input.pop();
+            }
+        }
+    }
+
+    pub fn delete_forward(&mut self) {
+        if let Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } = self {
+            let pos = clamp_char_boundary(input, *cursor);
+            *cursor = pos;
+            if let Some(ch) = input[pos..].chars().next() {
+                input.drain(pos..pos + ch.len_utf8());
+            }
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        if let Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } = self {
+            let pos = clamp_char_boundary(input, *cursor);
+            if pos == 0 {
+                *cursor = 0;
+                return;
+            }
+            if let Some((prev, _)) = input[..pos].char_indices().next_back() {
+                *cursor = prev;
+            }
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        if let Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } = self {
+            let pos = clamp_char_boundary(input, *cursor);
+            if let Some(ch) = input[pos..].chars().next() {
+                *cursor = pos + ch.len_utf8();
+            } else {
+                *cursor = input.len();
+            }
+        }
+    }
+
+    pub fn move_word_left(&mut self) {
+        if let Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } = self {
+            let mut pos = clamp_char_boundary(input, *cursor);
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            while pos > 0 {
+                let Some((prev, ch)) = input[..pos].char_indices().next_back() else {
+                    break;
+                };
+                if !ch.is_whitespace() {
+                    break;
+                }
+                pos = prev;
+            }
+            if pos > 0
+                && let Some((prev, ch)) = input[..pos].char_indices().next_back()
+            {
+                let target_word = is_word(ch);
+                pos = prev;
+                while pos > 0 {
+                    let Some((p, c)) = input[..pos].char_indices().next_back() else {
+                        break;
+                    };
+                    if c.is_whitespace() || is_word(c) != target_word {
+                        break;
+                    }
+                    pos = p;
+                }
+            }
+            *cursor = pos;
+        }
+    }
+
+    pub fn move_word_right(&mut self) {
+        if let Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } = self {
+            let mut pos = clamp_char_boundary(input, *cursor);
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            while let Some(ch) = input[pos..].chars().next() {
+                if !ch.is_whitespace() {
+                    break;
+                }
+                pos += ch.len_utf8();
+            }
+            if let Some(ch) = input[pos..].chars().next() {
+                let target_word = is_word(ch);
+                pos += ch.len_utf8();
+                while let Some(c) = input[pos..].chars().next() {
+                    if c.is_whitespace() || is_word(c) != target_word {
+                        break;
+                    }
+                    pos += c.len_utf8();
+                }
+            }
+            *cursor = pos;
+        }
+    }
+
+    pub fn move_home(&mut self, wrap_width: usize, doc_edge: bool) {
+        if let Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } = self {
+            if doc_edge {
+                *cursor = 0;
+                return;
+            }
+            let lines = layout_prompt_lines(input, wrap_width);
+            let (row, _) = cursor_visual_pos(&lines, input, *cursor);
+            if let Some(line) = lines.get(row) {
+                *cursor = line.start_byte;
+            }
+        }
+    }
+
+    pub fn move_end(&mut self, wrap_width: usize, doc_edge: bool) {
+        if let Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } = self {
+            if doc_edge {
+                *cursor = input.len();
+                return;
+            }
+            let lines = layout_prompt_lines(input, wrap_width);
+            let (row, _) = cursor_visual_pos(&lines, input, *cursor);
+            if let Some(line) = lines.get(row) {
+                *cursor = line.end_byte;
+            }
+        }
+    }
+
+    pub fn move_up(&mut self, wrap_width: usize) {
+        if let Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } = self {
+            let lines = layout_prompt_lines(input, wrap_width);
+            let (row, col_w) = cursor_visual_pos(&lines, input, *cursor);
+            if row == 0 {
+                *cursor = 0;
+            } else if let Some(prev) = lines.get(row - 1) {
+                *cursor = byte_offset_for_col(prev, input, col_w);
+            }
+        }
+    }
+
+    pub fn move_down(&mut self, wrap_width: usize) {
+        if let Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } = self {
+            let lines = layout_prompt_lines(input, wrap_width);
+            let (row, col_w) = cursor_visual_pos(&lines, input, *cursor);
+            if row + 1 >= lines.len() {
+                *cursor = input.len();
+            } else if let Some(next) = lines.get(row + 1) {
+                *cursor = byte_offset_for_col(next, input, col_w);
+            }
+        }
+    }
+
+    pub fn set_cursor_at_visual(&mut self, wrap_width: usize, row: usize, col_w: usize) {
+        if let Self::NewTask { input, cursor, .. } | Self::EditTask { input, cursor, .. } = self {
+            let lines = layout_prompt_lines(input, wrap_width);
+            if let Some(line) = lines.get(row.min(lines.len().saturating_sub(1))) {
+                *cursor = byte_offset_for_col(line, input, col_w);
+            }
+        }
+    }
+}
+
+pub fn clamp_char_boundary(text: &str, idx: usize) -> usize {
+    let mut i = idx.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Wraps prompt text at `\n` and word boundaries while recording exact UTF-8 byte ranges.
+pub fn layout_prompt_lines(text: &str, max_width: usize) -> Vec<PromptLine> {
+    let w = max_width.max(1);
+    if text.is_empty() {
+        return vec![PromptLine {
+            text: String::new(),
+            start_byte: 0,
+            end_byte: 0,
+        }];
+    }
+
+    let mut lines: Vec<PromptLine> = Vec::new();
+    let mut cur_start = 0usize;
+    let mut cur_w = 0usize;
+    let mut last_space_byte: Option<usize> = None;
+
+    for (byte_idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            lines.push(PromptLine {
+                text: text[cur_start..byte_idx].to_string(),
+                start_byte: cur_start,
+                end_byte: byte_idx,
+            });
+            cur_start = byte_idx + ch.len_utf8();
+            cur_w = 0;
+            last_space_byte = None;
+            continue;
+        }
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cur_w + cw > w && byte_idx > cur_start {
+            if let Some(sp) = last_space_byte {
+                let mut head_end = sp;
+                while head_end > cur_start && text.as_bytes()[head_end - 1] == b' ' {
+                    head_end -= 1;
+                }
+                lines.push(PromptLine {
+                    text: text[cur_start..head_end].to_string(),
+                    start_byte: cur_start,
+                    end_byte: head_end,
+                });
+                let mut next_start = sp;
+                while next_start < byte_idx && text.as_bytes()[next_start] == b' ' {
+                    next_start += 1;
+                }
+                if ch == ' ' && next_start == byte_idx {
+                    cur_start = byte_idx + ch.len_utf8();
+                    cur_w = 0;
+                    last_space_byte = None;
+                    continue;
+                }
+                cur_start = next_start;
+                cur_w = text[cur_start..byte_idx].width();
+                last_space_byte = None;
+            } else {
+                lines.push(PromptLine {
+                    text: text[cur_start..byte_idx].to_string(),
+                    start_byte: cur_start,
+                    end_byte: byte_idx,
+                });
+                if ch == ' ' {
+                    cur_start = byte_idx + ch.len_utf8();
+                    cur_w = 0;
+                    last_space_byte = None;
+                    continue;
+                }
+                cur_start = byte_idx;
+                cur_w = 0;
+                last_space_byte = None;
+            }
+        }
+        if ch == ' ' {
+            last_space_byte = Some(byte_idx);
+        }
+        cur_w += cw;
+    }
+
+    lines.push(PromptLine {
+        text: text[cur_start..].to_string(),
+        start_byte: cur_start,
+        end_byte: text.len(),
+    });
+    if let Some(last) = lines.last()
+        && last.text.width() >= w
+    {
+        lines.push(PromptLine {
+            text: String::new(),
+            start_byte: text.len(),
+            end_byte: text.len(),
+        });
+    }
+    lines
+}
+
+pub fn cursor_visual_pos(lines: &[PromptLine], text: &str, cursor: usize) -> (usize, usize) {
+    let cur = clamp_char_boundary(text, cursor);
+    if lines.is_empty() {
+        return (0, 0);
+    }
+    for (idx, line) in lines.iter().enumerate().rev() {
+        if cur >= line.start_byte && cur <= line.end_byte {
+            return (idx, text[line.start_byte..cur].width());
+        }
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        if cur < line.start_byte {
+            if idx > 0 {
+                return (idx - 1, lines[idx - 1].text.width());
+            }
+            return (0, 0);
+        }
+    }
+    let last_idx = lines.len() - 1;
+    (last_idx, lines[last_idx].text.width())
+}
+
+pub fn byte_offset_for_col(line: &PromptLine, text: &str, target_col_w: usize) -> usize {
+    let start = clamp_char_boundary(text, line.start_byte);
+    let end = clamp_char_boundary(text, line.end_byte);
+    let mut acc = 0usize;
+    for (rel, ch) in text[start..end].char_indices() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if acc + cw > target_col_w {
+            return start + rel;
+        }
+        acc += cw;
+    }
+    end
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +486,9 @@ pub struct TasksGeometry {
     pub row_hits: Vec<TaskRowHit>,
     pub commit_picker_hits: Vec<(Rect, usize)>,
     pub prompt_priority_hits: Vec<(Rect, TaskPriority)>,
+    pub prompt_text_area: Rect,
+    pub prompt_inner_width: usize,
+    pub prompt_scroll: usize,
 }
 
 pub struct TasksState {
@@ -520,15 +868,18 @@ impl TasksState {
     pub fn start_new_task(&mut self) {
         self.prompt = Some(TaskPrompt::NewTask {
             input: String::new(),
+            cursor: 0,
             priority: TaskPriority::Medium,
         });
     }
 
     pub fn start_edit_selected(&mut self) {
         if let Some(task) = self.selected_task() {
+            let len = task.title.len();
             self.prompt = Some(TaskPrompt::EditTask {
                 id: task.id,
                 input: task.title.clone(),
+                cursor: len,
                 priority: task.priority,
             });
         }
