@@ -465,8 +465,10 @@ contexts:
       scope: keyword.operator.expression.tsx
     - match: '[|&]'
       scope: keyword.operator.type.tsx
-    - match: '[?:]'
-      scope: keyword.operator.ternary.tsx
+    - match: '\?'
+      scope: keyword.operator.optional.tsx
+    - match: ':'
+      scope: punctuation.separator.key-value.tsx
     - match: '\b([A-Za-z_$][A-Za-z0-9_$]*)(?=\??:)'
       captures:
         1: variable.other.property.tsx

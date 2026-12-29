@@ -1,3 +1,6 @@
+use std::path::Path;
+use std::sync::Arc;
+
 use image::RgbaImage;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -6,22 +9,31 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::core::theme::Theme;
+use crate::features::media_viewer::graphics::{
+    NativePlacementKey, PendingNativeImage, prepare_kitty_png, terminal_cell_pixels,
+};
 use crate::features::media_viewer::{
     MediaEntry, MediaKind, MediaLoadState, MediaMetadata, MediaToolbarGeometry, format_file_size,
 };
 
-/// Renders the integrated TrueColor half-block (`▀`) Media Viewer for Images, SVGs, Animated GIFs,
-/// and Videos with interactive toolbar controls and metadata/playback timeline footer.
+/// Renders the integrated Media Viewer for Images, SVGs, Animated GIFs, and Videos.
+/// Uses the native Kitty Graphics Protocol (`f=100` lossless PNG) when supported,
+/// falling back cleanly to TrueColor half-blocks (`▀`) on classic terminals.
+#[allow(clippy::too_many_arguments)]
 pub fn render_media_viewer(
     frame: &mut Frame,
     area: Rect,
     entry: &mut MediaEntry,
+    path: &Path,
     file_name: &str,
     theme: &Theme,
-) -> MediaToolbarGeometry {
+    use_native_kitty: bool,
+    native_id: u32,
+) -> (MediaToolbarGeometry, Option<PendingNativeImage>) {
     let mut geom = MediaToolbarGeometry::default();
+    let mut pending_native = None;
     if area.width < 10 || area.height < 4 {
-        return geom;
+        return (geom, None);
     }
 
     let chunks = Layout::default()
@@ -40,9 +52,9 @@ pub fn render_media_viewer(
 
     render_toolbar(frame, toolbar_area, entry, file_name, theme, &mut geom);
 
-    let state_arc = std::sync::Arc::clone(&entry.state);
+    let state_arc = Arc::clone(&entry.state);
     let Ok(guard) = state_arc.lock() else {
-        return geom;
+        return (geom, None);
     };
 
     match &*guard {
@@ -77,22 +89,91 @@ pub fn render_media_viewer(
         MediaLoadState::Ready { frames, meta } => {
             let frame_idx = entry.current_frame.min(frames.len().saturating_sub(1));
             if let Some(active_frame) = frames.get(frame_idx) {
-                render_halfblock_canvas(
-                    frame,
-                    canvas_area,
-                    &active_frame.image,
-                    frame_idx,
-                    entry,
-                    theme,
-                );
+                if use_native_kitty {
+                    frame.render_widget(
+                        Paragraph::new("").style(Style::default().bg(theme.bg)),
+                        canvas_area,
+                    );
+                    let bg_rgb = color_to_rgb(theme.bg, (30, 34, 42));
+                    let key = NativePlacementKey {
+                        path: path.to_path_buf(),
+                        frame_idx,
+                        area: canvas_area,
+                        zoom_percent: entry.zoom_percent,
+                        pan_x: entry.pan_x,
+                        pan_y: entry.pan_y,
+                        checkerboard: entry.checkerboard,
+                        bg_rgb,
+                    };
+                    let cached = entry
+                        .cached_native
+                        .as_ref()
+                        .filter(|(k, _, _, _, _, _)| k == &key)
+                        .map(|(_, col, row, cols, rows, bytes)| {
+                            (*col, *row, *cols, *rows, Arc::clone(bytes))
+                        });
+                    let prepared = cached.or_else(|| {
+                        let (col, row, cols, rows, png) = prepare_kitty_png(
+                            &active_frame.image,
+                            canvas_area,
+                            entry.zoom_percent,
+                            entry.pan_x,
+                            entry.pan_y,
+                            entry.checkerboard,
+                            bg_rgb,
+                            terminal_cell_pixels(),
+                        )?;
+                        let arc = Arc::new(png);
+                        entry.cached_native =
+                            Some((key.clone(), col, row, cols, rows, Arc::clone(&arc)));
+                        Some((col, row, cols, rows, arc))
+                    });
+                    if let Some((col, row, cols, rows, png_bytes)) = prepared {
+                        pending_native = Some(PendingNativeImage {
+                            id: native_id,
+                            key,
+                            col,
+                            row,
+                            cols,
+                            rows,
+                            png_bytes,
+                        });
+                    } else {
+                        render_halfblock_canvas(
+                            frame,
+                            canvas_area,
+                            &active_frame.image,
+                            frame_idx,
+                            entry,
+                            theme,
+                        );
+                    }
+                } else {
+                    render_halfblock_canvas(
+                        frame,
+                        canvas_area,
+                        &active_frame.image,
+                        frame_idx,
+                        entry,
+                        theme,
+                    );
+                }
             }
             if entry.show_info {
-                render_metadata_footer(frame, footer_area, entry, meta, frames.len(), theme);
+                render_metadata_footer(
+                    frame,
+                    footer_area,
+                    entry,
+                    meta,
+                    frames.len(),
+                    use_native_kitty,
+                    theme,
+                );
             }
         }
     }
 
-    geom
+    (geom, pending_native)
 }
 
 fn render_toolbar(
@@ -412,6 +493,7 @@ fn render_metadata_footer(
     entry: &MediaEntry,
     meta: &MediaMetadata,
     loaded_frames: usize,
+    use_native_kitty: bool,
     theme: &Theme,
 ) {
     let size_txt = format_file_size(meta.file_size_bytes);
@@ -420,6 +502,7 @@ fn render_metadata_footer(
         .as_deref()
         .map(|c| format!(" ({c})"))
         .unwrap_or_default();
+    let mode_txt = if use_native_kitty { " · HD" } else { "" };
 
     let timeline = if loaded_frames > 1 {
         let cur = entry.current_frame.min(loaded_frames - 1);
@@ -450,7 +533,7 @@ fn render_metadata_footer(
     };
 
     let full = format!(
-        " {}{codec_txt} · {}×{} px · {size_txt}{timeline} ",
+        " {}{codec_txt}{mode_txt} · {}×{} px · {size_txt}{timeline} ",
         meta.format_label, meta.orig_width, meta.orig_height
     );
     render_footer_text(frame, area, &full, theme);

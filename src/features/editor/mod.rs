@@ -37,6 +37,8 @@ pub struct TabHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WelcomeAction {
+    OpenFolder,
+    OpenFile,
     NewFile,
     QuickOpen,
     GlobalSearch,

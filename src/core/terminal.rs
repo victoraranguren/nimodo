@@ -54,7 +54,12 @@ impl TerminalGuard {
         })
     }
 
+    pub fn enhanced_keys(&self) -> bool {
+        self.enhanced_keys
+    }
+
     pub fn leave(&mut self) {
+        let _ = std::io::Write::write_all(self.terminal.backend_mut(), b"\x1B_Ga=d,d=A,q=2\x1B\\");
         if self.enhanced_keys {
             let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
             self.enhanced_keys = false;
@@ -81,6 +86,7 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
+        let _ = io::Write::write_all(&mut stdout, b"\x1B_Ga=d,d=A,q=2\x1B\\");
         let _ = execute!(
             stdout,
             PopKeyboardEnhancementFlags,

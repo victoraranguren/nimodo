@@ -36,7 +36,7 @@ Many engineers love the speed and look of terminal editors like Neovim (Telescop
 - **Built-in JSX / TSX Highlight (`nimodo.jsx-highlight` Core Extension)**:
   - Native, zero-dependency syntax highlighting enabled by default for **JSX, TSX, TypeScript, and modern JavaScript/React** (`.jsx`, `.tsx`, `.ts`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs`) with authentic Antigravity / VS Code TextMate scopes (`entity.name.tag`, `support.class.component`, `entity.other.attribute-name`, `punctuation.section.embedded`, template interpolations, TS generics, fragments, and nested expressions).
 - **Native Incremental LSP + Bun-Accelerated Linters**:
-  - Built-in JSON-RPC LSP client (`rust-analyzer`, `vtsls`/`typescript-language-server`, `gopls`, `solidity-language-server`, `pyright`) with incremental `didChange`, 80 ms debounce, UTF-16 column mapping, **Autocomplete (`Ctrl+Space`)**, **Go to Definition (`F12` / `Ctrl+Click`)**, and **Hover (`F3` / `Alt+H`)**.
+  - Built-in JSON-RPC LSP client (`rust-analyzer`, `vtsls`/`typescript-language-server`, `gopls`, `solidity-language-server`, `pyright`) with incremental `didChange`, 80 ms debounce, UTF-16 column mapping, **Autocomplete (`Ctrl+Space / Alt+/`)**, **Go to Definition (`F12` / `Ctrl+Click`)**, and **Hover (`F3` / `Alt+H`)**.
   - Background linters for **TypeScript/JS/Next.js via Bun** (`oxlint`, `biome`, `tsc --noEmit`, `eslint`, `bun build`), **Rust** (`cargo check` / `clippy`), **Go** (`golangci-lint` / `go vet`), **Solidity** (`forge build`), and **JSON**, surfaced inline via Error Lens and `PROBLEMS` (`Ctrl+Shift+M`).
 - **GitLens Blame & Unified Diff Viewer**:
   - Inline commit blame on the active line, Source Control panel (`Ctrl+Shift+G`), Unified Diff viewer (`Alt+D`), and live per-line git gutter markers.
@@ -140,10 +140,10 @@ nimodo audit . --ci
 | `Ctrl+\` / `Alt+\` | Toggle 50/50 Split Editor Pane / Switch Active Pane |
 | `Alt+Z` | Toggle Visual Word Wrap |
 | `Ctrl+Z` / `Ctrl+Y` | Atomic Grouped Undo / Redo |
-| `Ctrl+Space` | LSP Autocomplete (also auto-triggers on `.` and `::`) |
+| `Ctrl+Space / Alt+/` | LSP Autocomplete (also auto-triggers on `.` and `::`) |
 | `F12` / `Ctrl+Click` | LSP Go to Definition |
 | `F3` / `Alt+H` | LSP Hover Documentation |
-| `Alt+Backspace` | Jump Back to Previous Location |
+| `Mouse Back / Forward` (`Alt+,` / `Alt+.` / `Alt+Backspace`) | Navigate Back / Forward in History (also closes modals on Back) |
 | `Ctrl+Shift+G` / `Alt+D` | Open Git Source Control / Unified Diff Viewer |
 | `Ctrl+Shift+X` | Open VSX Marketplace (Color Themes, Icon Themes, Bun Linters) |
 | `Ctrl+Shift+M` / `F6` | Toggle `PROBLEMS` Panel / Run Linters Manually |

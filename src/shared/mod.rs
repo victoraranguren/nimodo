@@ -1,3 +1,4 @@
+pub mod context_menu;
 pub mod fuzzy;
 pub mod icon_theme;
 pub mod icons;

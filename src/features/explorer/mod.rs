@@ -25,6 +25,18 @@ pub enum ExplorerPromptKind {
     ConfirmDelete(PathBuf),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplorerClipboardOp {
+    Copy,
+    Cut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorerClipboard {
+    pub path: PathBuf,
+    pub op: ExplorerClipboardOp,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExplorerPrompt {
     pub kind: ExplorerPromptKind,
@@ -52,6 +64,10 @@ pub struct ExplorerGeometry {
     pub activity_hits: Vec<(Rect, ActivityIcon)>,
     pub sidebar_area: Rect,
     pub resize_border_rect: Rect,
+    pub open_folder_btn_rect: Rect,
+    pub open_file_btn_rect: Rect,
+    pub new_file_btn_rect: Rect,
+    pub new_folder_btn_rect: Rect,
     pub list_area: Rect,
 }
 
@@ -65,6 +81,7 @@ pub struct ExplorerState {
     pub scroll: usize,
     pub show_hidden: bool,
     pub prompt: Option<ExplorerPrompt>,
+    pub clipboard: Option<ExplorerClipboard>,
     pub geometry: ExplorerGeometry,
 }
 
@@ -82,6 +99,7 @@ impl ExplorerState {
             scroll: 0,
             show_hidden: false,
             prompt: None,
+            clipboard: None,
             geometry: ExplorerGeometry::default(),
         };
         state.refresh();
@@ -261,6 +279,138 @@ impl ExplorerState {
         });
     }
 
+    pub fn has_clipboard(&self) -> bool {
+        self.clipboard
+            .as_ref()
+            .is_some_and(|item| item.path.exists())
+    }
+
+    pub fn copy_selected(&mut self) -> Option<String> {
+        let entry = self.selected_entry()?.clone();
+        self.clipboard = Some(ExplorerClipboard {
+            path: entry.path,
+            op: ExplorerClipboardOp::Copy,
+        });
+        Some(entry.name)
+    }
+
+    pub fn cut_selected(&mut self) -> Option<String> {
+        let entry = self.selected_entry()?.clone();
+        self.clipboard = Some(ExplorerClipboard {
+            path: entry.path,
+            op: ExplorerClipboardOp::Cut,
+        });
+        Some(entry.name)
+    }
+
+    /// Pastes the clipboard file/folder into the selected folder (or workspace root if `into_root`).
+    /// Returns `(toast_message, optional (old_path, new_path) if a Cut moved an item)`.
+    pub fn paste_clipboard(
+        &mut self,
+        into_root: bool,
+    ) -> Result<(String, Option<(PathBuf, PathBuf)>), NimodoError> {
+        let Some(item) = self.clipboard.clone() else {
+            return Ok((String::new(), None));
+        };
+        if !item.path.exists() {
+            self.clipboard = None;
+            return Ok(("Clipboard source no longer exists".to_string(), None));
+        }
+
+        let target_dir = if into_root {
+            self.root.clone()
+        } else {
+            self.target_dir_for_creation()
+        };
+
+        // Prevent pasting a directory into itself or one of its own descendants.
+        if item.path.is_dir() {
+            let src_canon = item
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| item.path.clone());
+            let dst_canon = target_dir
+                .canonicalize()
+                .unwrap_or_else(|_| target_dir.clone());
+            if dst_canon == src_canon || dst_canon.starts_with(&src_canon) {
+                return Ok(("Cannot paste a folder inside itself".to_string(), None));
+            }
+        }
+
+        let dest = unique_destination_path(&target_dir, &item.path);
+        let dest_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("item")
+            .to_string();
+
+        let moved_pair = match item.op {
+            ExplorerClipboardOp::Copy => {
+                copy_path_recursive(&item.path, &dest)?;
+                None
+            }
+            ExplorerClipboardOp::Cut => {
+                if item.path == dest {
+                    self.clipboard = None;
+                    return Ok((format!("Kept {dest_name} in place"), None));
+                }
+                if fs::rename(&item.path, &dest).is_err() {
+                    copy_path_recursive(&item.path, &dest)?;
+                    if item.path.is_dir() {
+                        fs::remove_dir_all(&item.path).map_err(|source| NimodoError::FileIo {
+                            path: item.path.clone(),
+                            source,
+                        })?;
+                    } else {
+                        fs::remove_file(&item.path).map_err(|source| NimodoError::FileIo {
+                            path: item.path.clone(),
+                            source,
+                        })?;
+                    }
+                }
+                self.clipboard = None;
+                Some((item.path, dest.clone()))
+            }
+        };
+
+        self.expanded_dirs.insert(target_dir);
+        self.refresh();
+        if let Some(idx) = self.entries.iter().position(|e| e.path == dest) {
+            self.selected = idx;
+        }
+
+        let verb = if moved_pair.is_some() {
+            "Moved"
+        } else {
+            "Pasted"
+        };
+        Ok((format!("{verb} {dest_name}"), moved_pair))
+    }
+
+    /// Duplicates the selected file or folder right next to it (`name copy.ext`).
+    pub fn duplicate_selected(&mut self) -> Result<Option<String>, NimodoError> {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return Ok(None);
+        };
+        let parent = entry
+            .path
+            .parent()
+            .map_or_else(|| self.root.clone(), Path::to_path_buf);
+        let dest = unique_destination_path(&parent, &entry.path);
+        copy_path_recursive(&entry.path, &dest)?;
+        let dest_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("copy")
+            .to_string();
+
+        self.refresh();
+        if let Some(idx) = self.entries.iter().position(|e| e.path == dest) {
+            self.selected = idx;
+        }
+        Ok(Some(format!("Duplicated as {dest_name}")))
+    }
+
     /// Executes the active explorer prompt and returns an optional newly created file to open.
     pub fn confirm_prompt(&mut self) -> Result<(String, Option<PathBuf>), NimodoError> {
         let Some(prompt) = self.prompt.take() else {
@@ -354,4 +504,74 @@ fn is_ignored_dir_or_hidden(name: &str, is_dir: bool) -> bool {
         return is_dir;
     }
     false
+}
+
+/// Computes a collision-free destination path inside `target_dir` (`foo.rs` -> `foo copy.rs` -> `foo copy 2.rs`).
+fn unique_destination_path(target_dir: &Path, source: &Path) -> PathBuf {
+    let file_name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("untitled");
+    let direct = target_dir.join(file_name);
+    if !direct.exists() {
+        return direct;
+    }
+
+    let (stem, ext) = if source.is_dir() {
+        (file_name, "")
+    } else if let Some((s, e)) = file_name.rsplit_once('.')
+        && !s.is_empty()
+    {
+        (s, e)
+    } else {
+        (file_name, "")
+    };
+
+    for idx in 1..10_000usize {
+        let suffix = if idx == 1 {
+            " copy".to_string()
+        } else {
+            format!(" copy {idx}")
+        };
+        let candidate_name = if ext.is_empty() {
+            format!("{stem}{suffix}")
+        } else {
+            format!("{stem}{suffix}.{ext}")
+        };
+        let candidate = target_dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    direct
+}
+
+fn copy_path_recursive(src: &Path, dst: &Path) -> Result<(), NimodoError> {
+    if src.is_dir() {
+        fs::create_dir_all(dst).map_err(|source| NimodoError::FileIo {
+            path: dst.to_path_buf(),
+            source,
+        })?;
+        let entries = fs::read_dir(src).map_err(|source| NimodoError::FileIo {
+            path: src.to_path_buf(),
+            source,
+        })?;
+        for entry in entries.flatten() {
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_path_recursive(&child_src, &child_dst)?;
+        }
+    } else {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|source| NimodoError::FileIo {
+                path: dst.to_path_buf(),
+                source,
+            })?;
+        }
+        fs::copy(src, dst).map_err(|source| NimodoError::FileIo {
+            path: dst.to_path_buf(),
+            source,
+        })?;
+    }
+    Ok(())
 }

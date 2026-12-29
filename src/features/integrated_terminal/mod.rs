@@ -287,6 +287,31 @@ impl IntegratedTerminal {
         Ok(self.active)
     }
 
+    /// Reuses an existing session with `alias` (or spawns a new one) and executes `command` inside its PTY.
+    pub fn run_command_in_alias(
+        &mut self,
+        cwd: &Path,
+        rows: u16,
+        cols: u16,
+        alias: &str,
+        command: &str,
+    ) -> Result<(), NimodoError> {
+        if let Some(idx) = self.sessions.iter().position(|s| s.alias == alias) {
+            self.select_session(idx);
+        } else {
+            self.spawn_new_session(cwd, rows, cols, Some(alias.to_string()))?;
+        }
+        if let Some(session) = self.active_session_mut() {
+            session.scroll_to_bottom();
+            let payload = format!("{command}\n");
+            if let Some(writer) = &mut session.writer {
+                let _ = writer.write_all(payload.as_bytes());
+                let _ = writer.flush();
+            }
+        }
+        Ok(())
+    }
+
     /// Closes session at `idx`. Returns `true` if at least one session remains open.
     pub fn close_session(&mut self, idx: usize) -> bool {
         if idx >= self.sessions.len() {

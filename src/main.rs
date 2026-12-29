@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use crossterm::event;
 
 use crate::app::App;
+use crate::core::input::InputReader;
 use crate::core::terminal::TerminalGuard;
 use crate::core::theme::ThemeId;
 use crate::features::blockchain::{BlockchainState, WorkbenchMode};
+use crate::features::media_viewer::graphics::detect_native_protocol;
 use crate::shared::icons::IconMode;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -174,22 +175,29 @@ fn run() -> Result<ExitCode> {
     );
 
     let mut guard = TerminalGuard::enter()?;
+    app.enhanced_keys = guard.enhanced_keys();
+    app.media.native_protocol = detect_native_protocol();
+    let mut input = InputReader::new()?;
     let mut needs_redraw = true;
 
     while !app.should_quit {
         if needs_redraw || app.poll_background_dirty() {
             guard.terminal.draw(|frame| app.render(frame))?;
+            let _ = app
+                .media
+                .flush_native_graphics(guard.terminal.backend_mut());
             needs_redraw = false;
         }
 
-        if event::poll(Duration::from_millis(16))? {
-            let ev = event::read()?;
-            app.handle_event(ev);
+        if let Some(ev) = input.poll_event(Duration::from_millis(16))? {
+            app.handle_app_event(ev);
             needs_redraw = true;
 
-            while !app.should_quit && event::poll(Duration::from_millis(0))? {
-                let next_ev = event::read()?;
-                app.handle_event(next_ev);
+            while !app.should_quit {
+                match input.poll_event(Duration::from_millis(0))? {
+                    Some(next_ev) => app.handle_app_event(next_ev),
+                    None => break,
+                }
             }
         }
     }
