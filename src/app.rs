@@ -49,7 +49,7 @@ use crate::features::quick_open::view::render_quick_open;
 use crate::features::status_bar::view::{StatusBarGeometry, render_status_bar};
 use crate::features::status_bar::{StatusBarState, ToastKind};
 use crate::features::tasks::view::render_tasks_sidebar;
-use crate::features::tasks::{TaskPrompt, TasksState};
+use crate::features::tasks::{TaskPriority, TaskPrompt, TasksState};
 use crate::shared::context_menu::{
     ContextMenuAction, ContextMenuState, EditorWeb3Context, render_context_menu,
 };
@@ -784,6 +784,20 @@ impl App {
         if self.palette.open == Some(OverlayKind::GoToLine) {
             for ch in text.chars().filter(char::is_ascii_digit) {
                 self.palette.query.push(ch);
+            }
+            return;
+        }
+        if self.focus == Focus::Tasks
+            && let Some(prompt) = &mut self.tasks.prompt
+        {
+            match prompt {
+                TaskPrompt::NewTask { input, .. } | TaskPrompt::EditTask { input, .. } => {
+                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                    input.push_str(normalized.trim_end_matches('\n'));
+                }
+                TaskPrompt::AttachCommit { manual_input, .. } => {
+                    manual_input.push_str(single);
+                }
             }
             return;
         }
@@ -1628,6 +1642,32 @@ impl App {
             KeyCode::Char('f') => {
                 self.tasks.cycle_filter();
             }
+            KeyCode::Char('p') => {
+                if let Some(task) = self.tasks.selected_task().cloned() {
+                    match self.tasks.cycle_priority(task.id) {
+                        Ok(prio) => self
+                            .status
+                            .notify(format!("Prioridad: {}", prio.label()), ToastKind::Info),
+                        Err(e) => self.status.notify(e, ToastKind::Error),
+                    }
+                }
+            }
+            KeyCode::Char(c @ '1'..='4') => {
+                if let Some(task) = self.tasks.selected_task().cloned() {
+                    let prio = match c {
+                        '1' => TaskPriority::Low,
+                        '2' => TaskPriority::Medium,
+                        '3' => TaskPriority::High,
+                        _ => TaskPriority::Urgent,
+                    };
+                    match self.tasks.set_priority(task.id, prio) {
+                        Ok(()) => self
+                            .status
+                            .notify(format!("Prioridad: {}", prio.label()), ToastKind::Info),
+                        Err(e) => self.status.notify(e, ToastKind::Error),
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1635,9 +1675,26 @@ impl App {
     fn handle_tasks_prompt_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Esc => {
                 self.tasks.prompt = None;
+            }
+            KeyCode::Tab => {
+                if let Some(
+                    TaskPrompt::NewTask { priority, .. } | TaskPrompt::EditTask { priority, .. },
+                ) = &mut self.tasks.prompt
+                {
+                    *priority = priority.next();
+                }
+            }
+            KeyCode::BackTab => {
+                if let Some(
+                    TaskPrompt::NewTask { priority, .. } | TaskPrompt::EditTask { priority, .. },
+                ) = &mut self.tasks.prompt
+                {
+                    *priority = priority.prev();
+                }
             }
             KeyCode::Up => {
                 if let Some(TaskPrompt::AttachCommit { selected, .. }) = &mut self.tasks.prompt
@@ -1656,20 +1713,32 @@ impl App {
                 }
             }
             KeyCode::Enter => {
+                if (ctrl || shift || alt)
+                    && let Some(
+                        TaskPrompt::NewTask { input, .. } | TaskPrompt::EditTask { input, .. },
+                    ) = &mut self.tasks.prompt
+                {
+                    input.push('\n');
+                    return;
+                }
                 let Some(prompt) = self.tasks.prompt.take() else {
                     return;
                 };
                 match prompt {
-                    TaskPrompt::NewTask { input } => match self.tasks.add_task(&input) {
-                        Ok(_) => self.status.notify("Task added ✓", ToastKind::Success),
-                        Err(e) => self.status.notify(e, ToastKind::Warning),
-                    },
-                    TaskPrompt::EditTask { id, input } => {
-                        match self.tasks.rename_task(id, &input) {
-                            Ok(()) => self.status.notify("Task updated ✓", ToastKind::Success),
+                    TaskPrompt::NewTask { input, priority } => {
+                        match self.tasks.add_task_with_priority(&input, priority) {
+                            Ok(_) => self.status.notify("Task added ✓", ToastKind::Success),
                             Err(e) => self.status.notify(e, ToastKind::Warning),
                         }
                     }
+                    TaskPrompt::EditTask {
+                        id,
+                        input,
+                        priority,
+                    } => match self.tasks.update_task(id, &input, priority) {
+                        Ok(()) => self.status.notify("Task updated ✓", ToastKind::Success),
+                        Err(e) => self.status.notify(e, ToastKind::Warning),
+                    },
                     TaskPrompt::AttachCommit {
                         task_id,
                         commits,
@@ -1691,8 +1760,16 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('j' | 'J') if ctrl && !alt => {
+                if let Some(
+                    TaskPrompt::NewTask { input, .. } | TaskPrompt::EditTask { input, .. },
+                ) = &mut self.tasks.prompt
+                {
+                    input.push('\n');
+                }
+            }
             KeyCode::Backspace => match &mut self.tasks.prompt {
-                Some(TaskPrompt::NewTask { input } | TaskPrompt::EditTask { input, .. }) => {
+                Some(TaskPrompt::NewTask { input, .. } | TaskPrompt::EditTask { input, .. }) => {
                     input.pop();
                 }
                 Some(TaskPrompt::AttachCommit { manual_input, .. }) => {
@@ -1701,7 +1778,7 @@ impl App {
                 None => {}
             },
             KeyCode::Char(c) if !ctrl && !alt => match &mut self.tasks.prompt {
-                Some(TaskPrompt::NewTask { input } | TaskPrompt::EditTask { input, .. }) => {
+                Some(TaskPrompt::NewTask { input, .. } | TaskPrompt::EditTask { input, .. }) => {
                     input.push(c);
                 }
                 Some(TaskPrompt::AttachCommit { manual_input, .. }) => {
@@ -2207,6 +2284,19 @@ impl App {
                         }
                         return;
                     }
+                    for &(hit_rect, prio) in &self.tasks.geometry.prompt_priority_hits.clone() {
+                        if contains_point(hit_rect, col, row) {
+                            self.focus = Focus::Tasks;
+                            if let Some(
+                                TaskPrompt::NewTask { priority, .. }
+                                | TaskPrompt::EditTask { priority, .. },
+                            ) = &mut self.tasks.prompt
+                            {
+                                *priority = prio;
+                            }
+                            return;
+                        }
+                    }
                     for &(hit_rect, idx) in &self.tasks.geometry.commit_picker_hits.clone() {
                         if contains_point(hit_rect, col, row) {
                             if let Some(TaskPrompt::AttachCommit {
@@ -2249,6 +2339,18 @@ impl App {
                             self.focus = Focus::Tasks;
                             if let Ok(()) = self.tasks.delete_task(hit.task_id) {
                                 self.status.notify("Task deleted", ToastKind::Info);
+                            }
+                            return;
+                        }
+                        if contains_point(hit.priority_rect, col, row) {
+                            self.focus = Focus::Tasks;
+                            self.tasks.select_by_id(hit.task_id);
+                            match self.tasks.cycle_priority(hit.task_id) {
+                                Ok(prio) => self.status.notify(
+                                    format!("Prioridad: {}", prio.label()),
+                                    ToastKind::Info,
+                                ),
+                                Err(e) => self.status.notify(e, ToastKind::Error),
                             }
                             return;
                         }
@@ -2699,11 +2801,17 @@ impl App {
                 } else {
                     let word_wrap = self.editor.word_wrap;
                     let max_scroll_x = self.editor.geometry.max_scroll_x;
+                    let h_sb = self.editor.geometry.h_scrollbar_rect;
+                    let text_area = self.editor.geometry.text_area;
+                    let over_h_sb = h_sb.width > 0
+                        && row == h_sb.y
+                        && col >= text_area.x
+                        && col < text_area.x.saturating_add(text_area.width);
+                    let horizontal_wheel = mouse.modifiers.contains(KeyModifiers::SHIFT)
+                        || mouse.modifiers.contains(KeyModifiers::ALT)
+                        || over_h_sb;
                     if let Some(doc) = self.editor.active_doc_mut() {
-                        if mouse.modifiers.contains(KeyModifiers::SHIFT)
-                            && !word_wrap
-                            && max_scroll_x > 0
-                        {
+                        if horizontal_wheel && !word_wrap && max_scroll_x > 0 {
                             doc.scroll_horizontal_by(-6, max_scroll_x);
                         } else {
                             doc.scroll_viewport_by(-4);
@@ -2747,11 +2855,17 @@ impl App {
                 } else {
                     let word_wrap = self.editor.word_wrap;
                     let max_scroll_x = self.editor.geometry.max_scroll_x;
+                    let h_sb = self.editor.geometry.h_scrollbar_rect;
+                    let text_area = self.editor.geometry.text_area;
+                    let over_h_sb = h_sb.width > 0
+                        && row == h_sb.y
+                        && col >= text_area.x
+                        && col < text_area.x.saturating_add(text_area.width);
+                    let horizontal_wheel = mouse.modifiers.contains(KeyModifiers::SHIFT)
+                        || mouse.modifiers.contains(KeyModifiers::ALT)
+                        || over_h_sb;
                     if let Some(doc) = self.editor.active_doc_mut() {
-                        if mouse.modifiers.contains(KeyModifiers::SHIFT)
-                            && !word_wrap
-                            && max_scroll_x > 0
-                        {
+                        if horizontal_wheel && !word_wrap && max_scroll_x > 0 {
                             doc.scroll_horizontal_by(6, max_scroll_x);
                         } else {
                             doc.scroll_viewport_by(4);
@@ -6417,6 +6531,44 @@ mod tests {
         let after_shift_down = app.editor.active_doc().expect("doc").scroll_x;
         assert_eq!(after_shift_down, 12);
 
+        // Alt + ScrollDown / ScrollUp also scrolls horizontally (Konsole-friendly).
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: h_sb.x + 2,
+            row: h_sb.y.saturating_sub(2),
+            modifiers: KeyModifiers::ALT,
+        }));
+        terminal.draw(|f| app.render(f)).expect("render");
+        assert_eq!(app.editor.active_doc().expect("doc").scroll_x, 18);
+
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: h_sb.x + 2,
+            row: h_sb.y.saturating_sub(2),
+            modifiers: KeyModifiers::ALT,
+        }));
+        terminal.draw(|f| app.render(f)).expect("render");
+        assert_eq!(app.editor.active_doc().expect("doc").scroll_x, 12);
+
+        // Plain ScrollDown / ScrollUp over the horizontal scrollbar row scrolls horizontally.
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: h_sb.x + 2,
+            row: h_sb.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| app.render(f)).expect("render");
+        assert_eq!(app.editor.active_doc().expect("doc").scroll_x, 18);
+
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: h_sb.x + 2,
+            row: h_sb.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| app.render(f)).expect("render");
+        assert_eq!(app.editor.active_doc().expect("doc").scroll_x, 12);
+
         // Clicking near right end jumps near max_scroll_x.
         let click_col = h_sb.x + h_sb.width.saturating_sub(1);
         app.handle_event(Event::Mouse(MouseEvent {
@@ -6453,5 +6605,110 @@ mod tests {
         assert_eq!(app.editor.active_doc().expect("doc").scroll_x, 0);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tasks_markdown_multiline_ctrl_enter_and_priorities_work() {
+        let dir =
+            std::env::temp_dir().join(format!("nimodo_tasks_md_ui_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut app = App::new(
+            dir.clone(),
+            None,
+            Some(ThemeId::TokyoNight),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.config.lint_on_save = false;
+        app.config.git_blame = false;
+        app.dispatch(Action::ToggleTasks);
+        assert_eq!(app.focus, Focus::Tasks);
+
+        // Open new task prompt (`a`), enter heading, Ctrl+Enter newline, checklist + link, Tab x2 -> Urgent, Enter to save.
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        )));
+        for ch in "# Release".chars() {
+            app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::CONTROL,
+        )));
+        for ch in "- [x] **Done** [docs](https://example.com)".chars() {
+            app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+
+        assert_eq!(app.tasks.items.len(), 1);
+        assert_eq!(app.tasks.items[0].priority, TaskPriority::Urgent);
+        assert!(app.tasks.items[0].title.contains('\n'));
+
+        app.explorer.set_width(38);
+        let backend = TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("render md tasks");
+
+        let buf = terminal.backend().buffer();
+        let sidebar_text: String = (0..30)
+            .map(|y| (0..44).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            sidebar_text.contains("Urgente"),
+            "expected Urgente badge:\n{sidebar_text}"
+        );
+        assert!(
+            sidebar_text.contains("Release"),
+            "expected heading:\n{sidebar_text}"
+        );
+        assert!(
+            sidebar_text.contains("docs"),
+            "expected link label:\n{sidebar_text}"
+        );
+
+        let has_bold = (0..30).any(|y| {
+            (0..44).any(|x| {
+                buf[(x, y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD)
+            })
+        });
+        let has_underlined = (0..30).any(|y| {
+            (0..44).any(|x| {
+                buf[(x, y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::UNDERLINED)
+            })
+        });
+        assert!(has_bold, "expected bold Markdown text");
+        assert!(has_underlined, "expected underlined Markdown link");
+
+        // Clicking priority badge cycles Urgent -> Low ("Baja").
+        let prio_rect = app.tasks.geometry.row_hits[0].priority_rect;
+        assert!(prio_rect.width > 0);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: prio_rect.x + 1,
+            row: prio_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.tasks.items[0].priority, TaskPriority::Low);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

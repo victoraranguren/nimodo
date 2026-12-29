@@ -516,6 +516,33 @@ mod platform {
             return ParseStep::Ignore(len);
         };
         let (modifiers, kind, state) = parse_mod_and_kind(split.next());
+        if first == 27 {
+            let Some(cp) = split.next().and_then(|v| v.parse::<u32>().ok()) else {
+                return ParseStep::Ignore(len);
+            };
+            let code = match cp {
+                13 => KeyCode::Enter,
+                27 => KeyCode::Esc,
+                127 => KeyCode::Backspace,
+                9 => {
+                    if modifiers.contains(KeyModifiers::SHIFT) {
+                        KeyCode::BackTab
+                    } else {
+                        KeyCode::Tab
+                    }
+                }
+                _ => match char::from_u32(cp) {
+                    Some(c) => KeyCode::Char(c),
+                    None => return ParseStep::Ignore(len),
+                },
+            };
+            return ParseStep::Event(
+                AppEvent::Crossterm(Event::Key(KeyEvent::new_with_kind_and_state(
+                    code, modifiers, kind, state,
+                ))),
+                len,
+            );
+        }
         let code = match first {
             1 | 7 => KeyCode::Home,
             2 => KeyCode::Insert,
@@ -1005,6 +1032,77 @@ mod platform {
             assert_eq!(
                 parse_next_event(b"\x1B[200~hello\x1B[201~", false),
                 ParseStep::Event(AppEvent::Crossterm(Event::Paste("hello".to_string())), 17)
+            );
+        }
+
+        #[test]
+        fn decodes_sgr_horizontal_and_modified_mouse_wheel_and_modify_other_keys() {
+            let cases = [
+                (
+                    b"\x1B[<68;10;5M".as_slice(),
+                    MouseEventKind::ScrollUp,
+                    KeyModifiers::SHIFT,
+                ),
+                (
+                    b"\x1B[<69;10;5M".as_slice(),
+                    MouseEventKind::ScrollDown,
+                    KeyModifiers::SHIFT,
+                ),
+                (
+                    b"\x1B[<72;10;5M".as_slice(),
+                    MouseEventKind::ScrollUp,
+                    KeyModifiers::ALT,
+                ),
+                (
+                    b"\x1B[<73;10;5M".as_slice(),
+                    MouseEventKind::ScrollDown,
+                    KeyModifiers::ALT,
+                ),
+                (
+                    b"\x1B[<66;10;5M".as_slice(),
+                    MouseEventKind::ScrollLeft,
+                    KeyModifiers::NONE,
+                ),
+                (
+                    b"\x1B[<67;10;5M".as_slice(),
+                    MouseEventKind::ScrollRight,
+                    KeyModifiers::NONE,
+                ),
+            ];
+            for (seq, kind, modifiers) in cases {
+                assert_eq!(
+                    parse_next_event(seq, false),
+                    ParseStep::Event(
+                        AppEvent::Crossterm(Event::Mouse(MouseEvent {
+                            kind,
+                            column: 9,
+                            row: 4,
+                            modifiers,
+                        })),
+                        seq.len()
+                    )
+                );
+            }
+
+            assert_eq!(
+                parse_next_event(b"\x1B[27;5;13~", false),
+                ParseStep::Event(
+                    AppEvent::Crossterm(Event::Key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::CONTROL,
+                    ))),
+                    10
+                )
+            );
+            assert_eq!(
+                parse_next_event(b"\x1B[27;2;13~", false),
+                ParseStep::Event(
+                    AppEvent::Crossterm(Event::Key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::SHIFT,
+                    ))),
+                    10
+                )
             );
         }
     }
