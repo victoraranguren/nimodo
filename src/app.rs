@@ -706,6 +706,41 @@ impl App {
         }
     }
 
+    fn navigate_back(&mut self, fallback_tab: bool) {
+        let current = self.current_nav_location();
+        let target = self.nav_history.go_back(current).or_else(|| {
+            self.lsp
+                .pop_jump_back()
+                .map(|(path, line, col)| NavLocation { path, line, col })
+        });
+        if let Some(loc) = target {
+            self.open_file_inner(&loc.path, Some(loc.line + 1), false);
+            if let Some(doc) = self.editor.active_doc_mut() {
+                doc.cursor.col = loc.col.min(doc.line_len(doc.cursor.line));
+            }
+        } else if fallback_tab && self.editor.docs.len() > 1 {
+            self.editor.prev_tab();
+        } else {
+            self.status
+                .notify("Navigation history is empty", ToastKind::Info);
+        }
+    }
+
+    fn navigate_forward(&mut self, fallback_tab: bool) {
+        let current = self.current_nav_location();
+        if let Some(loc) = self.nav_history.go_forward(current) {
+            self.open_file_inner(&loc.path, Some(loc.line + 1), false);
+            if let Some(doc) = self.editor.active_doc_mut() {
+                doc.cursor.col = loc.col.min(doc.line_len(doc.cursor.line));
+            }
+        } else if fallback_tab && self.editor.docs.len() > 1 {
+            self.editor.next_tab();
+        } else {
+            self.status
+                .notify("Forward history is empty", ToastKind::Info);
+        }
+    }
+
     pub fn handle_app_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::Crossterm(ev) => self.handle_event(ev),
@@ -714,7 +749,7 @@ impl App {
                 self.lsp.completion = None;
                 self.lsp.hover = None;
                 if !self.close_active_modal() {
-                    self.dispatch(Action::JumpBack);
+                    self.navigate_back(true);
                 }
                 self.sync_focus_zoom();
             }
@@ -723,7 +758,7 @@ impl App {
                 self.lsp.completion = None;
                 self.lsp.hover = None;
                 if !self.is_modal_open() {
-                    self.dispatch(Action::JumpForward);
+                    self.navigate_forward(true);
                 }
                 self.sync_focus_zoom();
             }
@@ -3672,35 +3707,8 @@ impl App {
                     );
                 }
             }
-            Action::JumpBack => {
-                let current = self.current_nav_location();
-                let target = self.nav_history.go_back(current).or_else(|| {
-                    self.lsp
-                        .pop_jump_back()
-                        .map(|(path, line, col)| NavLocation { path, line, col })
-                });
-                if let Some(loc) = target {
-                    self.open_file_inner(&loc.path, Some(loc.line + 1), false);
-                    if let Some(doc) = self.editor.active_doc_mut() {
-                        doc.cursor.col = loc.col.min(doc.line_len(doc.cursor.line));
-                    }
-                } else {
-                    self.status
-                        .notify("Navigation history is empty", ToastKind::Info);
-                }
-            }
-            Action::JumpForward => {
-                let current = self.current_nav_location();
-                if let Some(loc) = self.nav_history.go_forward(current) {
-                    self.open_file_inner(&loc.path, Some(loc.line + 1), false);
-                    if let Some(doc) = self.editor.active_doc_mut() {
-                        doc.cursor.col = loc.col.min(doc.line_len(doc.cursor.line));
-                    }
-                } else {
-                    self.status
-                        .notify("Forward history is empty", ToastKind::Info);
-                }
-            }
+            Action::JumpBack => self.navigate_back(false),
+            Action::JumpForward => self.navigate_forward(false),
             Action::NewExplorerFile => {
                 self.explorer.visible = true;
                 self.focus = Focus::Explorer;
@@ -4891,6 +4899,29 @@ mod tests {
         assert!(app.is_modal_open());
         app.handle_app_event(AppEvent::MouseBack);
         assert!(!app.is_modal_open());
+        assert_eq!(
+            app.editor.active_doc().and_then(|d| d.path.as_deref()),
+            Some(
+                file_b
+                    .canonicalize()
+                    .unwrap_or_else(|_| file_b.clone())
+                    .as_path()
+            )
+        );
+
+        // When navigation history is exhausted and multiple tabs are open, side buttons switch tabs.
+        app.nav_history = NavigationHistory::new();
+        app.handle_app_event(AppEvent::MouseBack);
+        assert_eq!(
+            app.editor.active_doc().and_then(|d| d.path.as_deref()),
+            Some(
+                file_a
+                    .canonicalize()
+                    .unwrap_or_else(|_| file_a.clone())
+                    .as_path()
+            )
+        );
+        app.handle_app_event(AppEvent::MouseForward);
         assert_eq!(
             app.editor.active_doc().and_then(|d| d.path.as_deref()),
             Some(
