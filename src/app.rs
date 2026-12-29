@@ -1652,7 +1652,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char(c @ ('1' | '2' | '3' | '4')) => {
+            KeyCode::Char(c @ '1'..='4') => {
                 if let Some(task) = self.tasks.selected_task().cloned() {
                     let prio = match c {
                         '1' => TaskPriority::Low,
