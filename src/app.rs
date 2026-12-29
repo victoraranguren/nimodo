@@ -10,7 +10,9 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use crate::core::actions::Action;
 use crate::core::clipboard::ClipboardService;
 use crate::core::config::UserConfig;
-use crate::core::keymap::{map_editor_key, map_global_shortcut};
+use crate::core::input::AppEvent;
+use crate::core::keymap::{is_toggle_terminal_key, map_editor_key, map_global_shortcut};
+use crate::core::navigation::{NavLocation, NavigationHistory};
 use crate::core::theme::{Theme, ThemeId};
 use crate::core::zoom::{apply_terminal_zoom, clamp_zoom, zoom_percent};
 use crate::features::blockchain::fixes::{apply_web3_quick_fix, auto_pack_solidity_storage};
@@ -103,6 +105,8 @@ pub struct App {
     pub status_geom: StatusBarGeometry,
     pub clipboard: ClipboardService,
     pub context_menu: Option<ContextMenuState>,
+    pub nav_history: NavigationHistory,
+    pub enhanced_keys: bool,
     pub should_quit: bool,
     theme_backup: Option<(ThemeId, Theme)>,
     icon_theme_backup: Option<Option<VsCodeIconTheme>>,
@@ -196,6 +200,8 @@ impl App {
             status_geom: StatusBarGeometry::default(),
             clipboard: ClipboardService::new(),
             context_menu: None,
+            nav_history: NavigationHistory::new(),
+            enhanced_keys: false,
             should_quit: false,
             theme_backup: None,
             icon_theme_backup: None,
@@ -345,6 +351,7 @@ impl App {
     }
 
     pub fn render(&mut self, frame: &mut Frame) {
+        self.media.begin_frame();
         let theme = self.active_theme.clone();
         let root_area = frame.area();
 
@@ -390,11 +397,7 @@ impl App {
         );
 
         let mut cursor_target: Option<(u16, u16)> = None;
-        let modal_open = self.git.modal.open
-            || self.quick_open.open
-            || self.extensions.open
-            || self.blockchain.modal_open
-            || self.palette.open.is_some();
+        let modal_open = self.is_modal_open();
 
         let main_col = if horizontal.len() == 3 {
             let explorer_cursor = render_explorer(
@@ -462,6 +465,7 @@ impl App {
                 self.config.error_lens,
                 &theme,
                 self.focus == Focus::Editor && !modal_open,
+                !modal_open && self.context_menu.is_none(),
                 self.icon_mode,
                 self.active_icon_theme.as_ref(),
             );
@@ -512,6 +516,7 @@ impl App {
                 self.config.error_lens,
                 &theme,
                 self.focus == Focus::Editor && !modal_open,
+                !modal_open && self.context_menu.is_none(),
                 self.icon_mode,
                 self.active_icon_theme.as_ref(),
             );
@@ -597,6 +602,85 @@ impl App {
 
         if let Some((cx, cy)) = cursor_target {
             frame.set_cursor_position((cx, cy));
+        }
+    }
+
+    fn is_modal_open(&self) -> bool {
+        self.git.modal.open
+            || self.quick_open.open
+            || self.extensions.open
+            || self.blockchain.modal_open
+            || self.palette.open.is_some()
+    }
+
+    fn close_active_modal(&mut self) -> bool {
+        if self.palette.open.is_some() {
+            if let Some((prev_id, prev_theme)) = self.theme_backup.take() {
+                self.theme_id = prev_id;
+                self.active_theme = prev_theme;
+            }
+            if let Some(prev_icons) = self.icon_theme_backup.take() {
+                self.active_icon_theme = prev_icons;
+            }
+            self.palette.close();
+            return true;
+        }
+        if self.git.modal.open {
+            self.git.close_diff_modal();
+            return true;
+        }
+        if self.quick_open.open {
+            self.quick_open.close();
+            return true;
+        }
+        if self.extensions.open {
+            self.extensions.close();
+            return true;
+        }
+        if self.blockchain.modal_open {
+            self.blockchain.close_modal();
+            return true;
+        }
+        false
+    }
+
+    fn current_nav_location(&self) -> Option<NavLocation> {
+        let doc = self.editor.active_doc()?;
+        let path = doc.path.clone()?;
+        Some(NavLocation {
+            path,
+            line: doc.cursor.line,
+            col: doc.cursor.col,
+        })
+    }
+
+    fn record_nav_location(&mut self) {
+        if let Some(loc) = self.current_nav_location() {
+            self.nav_history.record(loc);
+        }
+    }
+
+    pub fn handle_app_event(&mut self, event: AppEvent) {
+        match event {
+            AppEvent::Crossterm(ev) => self.handle_event(ev),
+            AppEvent::MouseBack => {
+                self.context_menu = None;
+                self.lsp.completion = None;
+                self.lsp.hover = None;
+                if !self.close_active_modal() {
+                    self.dispatch(Action::JumpBack);
+                }
+                self.sync_focus_zoom();
+            }
+            AppEvent::MouseForward => {
+                self.context_menu = None;
+                self.lsp.completion = None;
+                self.lsp.hover = None;
+                if !self.is_modal_open() {
+                    self.dispatch(Action::JumpForward);
+                }
+                self.sync_focus_zoom();
+            }
         }
     }
 
@@ -848,7 +932,7 @@ impl App {
                 self.terminal.start_rename_active();
                 return;
             }
-            if ctrl && matches!(key.code, KeyCode::Char('`') | KeyCode::Char('j')) {
+            if is_toggle_terminal_key(key, self.enhanced_keys) {
                 self.dispatch(Action::ToggleTerminal);
                 return;
             }
@@ -903,7 +987,7 @@ impl App {
 
         // 5. Problems panel focus.
         if self.focus == Focus::Problems {
-            if let Some(action) = map_global_shortcut(key) {
+            if let Some(action) = map_global_shortcut(key, self.enhanced_keys) {
                 self.dispatch(action);
                 return;
             }
@@ -926,7 +1010,7 @@ impl App {
 
         // 6. Explorer focus.
         if self.focus == Focus::Explorer {
-            if let Some(action) = map_global_shortcut(key) {
+            if let Some(action) = map_global_shortcut(key, self.enhanced_keys) {
                 self.dispatch(action);
                 return;
             }
@@ -941,7 +1025,7 @@ impl App {
             .filter(|d| d.media_preview)
             .and_then(|d| d.path.clone())
         {
-            if let Some(action) = map_global_shortcut(key) {
+            if let Some(action) = map_global_shortcut(key, self.enhanced_keys) {
                 self.dispatch(action);
                 return;
             }
@@ -968,7 +1052,7 @@ impl App {
             return;
         }
 
-        if let Some(action) = map_editor_key(key) {
+        if let Some(action) = map_editor_key(key, self.enhanced_keys) {
             self.dispatch(action);
         }
     }
@@ -1263,12 +1347,13 @@ impl App {
             Some(OverlayKind::GoToLine) => match key.code {
                 KeyCode::Esc => self.palette.close(),
                 KeyCode::Enter => {
-                    if let Ok(line_num) = self.palette.query.trim().parse::<usize>()
-                        && let Some(doc) = self.editor.active_doc_mut()
-                    {
-                        doc.goto_line(line_num);
-                        self.status
-                            .notify(format!("Jumped to line {line_num}"), ToastKind::Info);
+                    if let Ok(line_num) = self.palette.query.trim().parse::<usize>() {
+                        self.record_nav_location();
+                        if let Some(doc) = self.editor.active_doc_mut() {
+                            doc.goto_line(line_num);
+                            self.status
+                                .notify(format!("Jumped to line {line_num}"), ToastKind::Info);
+                        }
                     }
                     self.palette.close();
                 }
@@ -1942,7 +2027,10 @@ impl App {
                             return;
                         }
                         if contains_point(hit.full_rect, col, row) {
-                            self.editor.active = hit.tab_index;
+                            if self.editor.active != hit.tab_index {
+                                self.record_nav_location();
+                                self.editor.active = hit.tab_index;
+                            }
                             return;
                         }
                     }
@@ -2017,6 +2105,25 @@ impl App {
                     {
                         self.dispatch(Action::OpenFileGitDiff);
                         return;
+                    }
+
+                    let prev_nav = if !alt && !ctrl {
+                        self.editor.active_doc().and_then(|d| {
+                            if d.cursor.line.abs_diff(target_line) > 15 {
+                                Some(NavLocation {
+                                    path: d.path.clone()?,
+                                    line: d.cursor.line,
+                                    col: d.cursor.col,
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(loc) = prev_nav {
+                        self.nav_history.record(loc);
                     }
 
                     if let Some(doc) = self.editor.active_doc_mut() {
@@ -2881,6 +2988,7 @@ impl App {
                 }
             }
             Action::GoToDefinition => {
+                self.record_nav_location();
                 if let Some(doc) = self.editor.active_doc_mut()
                     && !self.lsp.request_definition(&self.workspace_root, doc)
                 {
@@ -2891,13 +2999,32 @@ impl App {
                 }
             }
             Action::JumpBack => {
-                if let Some((path, line, col)) = self.lsp.pop_jump_back() {
-                    self.open_file(&path, Some(line + 1));
+                let current = self.current_nav_location();
+                let target = self.nav_history.go_back(current).or_else(|| {
+                    self.lsp
+                        .pop_jump_back()
+                        .map(|(path, line, col)| NavLocation { path, line, col })
+                });
+                if let Some(loc) = target {
+                    self.open_file_inner(&loc.path, Some(loc.line + 1), false);
                     if let Some(doc) = self.editor.active_doc_mut() {
-                        doc.cursor.col = col.min(doc.line_len(doc.cursor.line));
+                        doc.cursor.col = loc.col.min(doc.line_len(doc.cursor.line));
                     }
                 } else {
-                    self.status.notify("Jump history is empty", ToastKind::Info);
+                    self.status
+                        .notify("Navigation history is empty", ToastKind::Info);
+                }
+            }
+            Action::JumpForward => {
+                let current = self.current_nav_location();
+                if let Some(loc) = self.nav_history.go_forward(current) {
+                    self.open_file_inner(&loc.path, Some(loc.line + 1), false);
+                    if let Some(doc) = self.editor.active_doc_mut() {
+                        doc.cursor.col = loc.col.min(doc.line_len(doc.cursor.line));
+                    }
+                } else {
+                    self.status
+                        .notify("Forward history is empty", ToastKind::Info);
                 }
             }
             Action::NewExplorerFile => {
@@ -3055,8 +3182,18 @@ impl App {
                 let idx = self.editor.active;
                 self.close_tab_at(idx);
             }
-            Action::NextTab => self.editor.next_tab(),
-            Action::PrevTab => self.editor.prev_tab(),
+            Action::NextTab => {
+                if self.editor.docs.len() > 1 {
+                    self.record_nav_location();
+                }
+                self.editor.next_tab();
+            }
+            Action::PrevTab => {
+                if self.editor.docs.len() > 1 {
+                    self.record_nav_location();
+                }
+                self.editor.prev_tab();
+            }
             Action::ToggleSplitEditor => {
                 let opened = self.editor.toggle_split();
                 let msg = if opened {
@@ -3694,6 +3831,21 @@ impl App {
     }
 
     fn open_file(&mut self, path: &Path, jump_line: Option<usize>) {
+        self.open_file_inner(path, jump_line, true);
+    }
+
+    fn open_file_inner(&mut self, path: &Path, jump_line: Option<usize>, record_history: bool) {
+        if record_history && let Some(cur) = self.current_nav_location() {
+            let target_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            let cur_canon = cur.path.canonicalize().unwrap_or_else(|_| cur.path.clone());
+            let line_jump = jump_line.is_some_and(|ln| {
+                let target_line = ln.saturating_sub(1);
+                cur.line.abs_diff(target_line) > 5
+            });
+            if cur_canon != target_canon || line_jump {
+                self.nav_history.record(cur);
+            }
+        }
         match self.editor.open_file(path) {
             Ok(_) => {
                 self.focus = Focus::Editor;
@@ -3973,6 +4125,104 @@ mod tests {
             .map(|d| d.line_string(2))
             .unwrap_or_default();
         assert_eq!(line, "    calculate_rent");
+    }
+
+    #[test]
+    fn ctrl_backtick_legacy_nul_toggles_terminal_open_and_closed() {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::TokyoNight),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.enhanced_keys = false;
+        app.focus = Focus::Editor;
+        assert_eq!(app.bottom_panel, BottomPanelMode::Hidden);
+
+        let legacy_ctrl_backtick =
+            Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        app.handle_event(legacy_ctrl_backtick.clone());
+        assert_eq!(app.bottom_panel, BottomPanelMode::Terminal);
+        assert_eq!(app.focus, Focus::Terminal);
+        assert!(app.lsp.completion.is_none());
+
+        app.handle_event(legacy_ctrl_backtick);
+        assert_eq!(app.bottom_panel, BottomPanelMode::Hidden);
+        assert_eq!(app.focus, Focus::Editor);
+        assert!(app.lsp.completion.is_none());
+    }
+
+    #[test]
+    fn mouse_side_buttons_navigate_back_and_forward_and_close_modals() {
+        let dir = std::env::temp_dir().join(format!("nimodo_nav_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file_a = dir.join("a.rs");
+        let file_b = dir.join("b.rs");
+        std::fs::write(&file_a, "line 1\nline 2\nline 3\n").expect("write a.rs");
+        std::fs::write(&file_b, "alpha\nbeta\n").expect("write b.rs");
+
+        let mut app = App::new(
+            dir.clone(),
+            None,
+            Some(ThemeId::TokyoNight),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.open_file(&file_a, None);
+        if let Some(doc) = app.editor.active_doc_mut() {
+            doc.cursor.line = 1;
+        }
+        app.open_file(&file_b, None);
+        assert_eq!(
+            app.editor.active_doc().and_then(|d| d.path.as_deref()),
+            Some(
+                file_b
+                    .canonicalize()
+                    .unwrap_or_else(|_| file_b.clone())
+                    .as_path()
+            )
+        );
+
+        app.handle_app_event(AppEvent::MouseBack);
+        assert_eq!(
+            app.editor.active_doc().and_then(|d| d.path.as_deref()),
+            Some(
+                file_a
+                    .canonicalize()
+                    .unwrap_or_else(|_| file_a.clone())
+                    .as_path()
+            )
+        );
+
+        app.handle_app_event(AppEvent::MouseForward);
+        assert_eq!(
+            app.editor.active_doc().and_then(|d| d.path.as_deref()),
+            Some(
+                file_b
+                    .canonicalize()
+                    .unwrap_or_else(|_| file_b.clone())
+                    .as_path()
+            )
+        );
+
+        app.dispatch(Action::OpenCommandPalette);
+        assert!(app.is_modal_open());
+        app.handle_app_event(AppEvent::MouseBack);
+        assert!(!app.is_modal_open());
+        assert_eq!(
+            app.editor.active_doc().and_then(|d| d.path.as_deref()),
+            Some(
+                file_b
+                    .canonicalize()
+                    .unwrap_or_else(|_| file_b.clone())
+                    .as_path()
+            )
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4892,6 +5142,24 @@ mod tests {
         terminal
             .draw(|f| app.render(f))
             .expect("svg back to preview render");
+
+        // Press Ctrl+W -> closes each active media viewer tab cleanly.
+        assert_eq!(app.editor.docs.len(), 3);
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('w'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(app.editor.docs.len(), 2);
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('w'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(app.editor.docs.len(), 1);
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('w'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(app.editor.docs.is_empty());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

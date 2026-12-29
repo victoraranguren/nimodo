@@ -191,6 +191,7 @@ pub struct GitState {
     pub branch: Option<String>,
     pub git_root: Option<PathBuf>,
     pub file_statuses: HashMap<PathBuf, GitFileStatus>,
+    pub dir_statuses: HashMap<PathBuf, GitFileStatus>,
     pub changed_files: Vec<GitChangedFile>,
     pub modal: GitDiffModalState,
     blame_cache: HashMap<PathBuf, HashMap<usize, GitBlameInfo>>,
@@ -207,6 +208,7 @@ impl GitState {
             branch: None,
             git_root: None,
             file_statuses: HashMap::new(),
+            dir_statuses: HashMap::new(),
             changed_files: Vec::new(),
             modal: GitDiffModalState::default(),
             blame_cache: HashMap::new(),
@@ -222,8 +224,10 @@ impl GitState {
     pub fn refresh_workspace(&mut self, workspace_root: &Path) {
         self.branch = read_branch(workspace_root);
         self.git_root = read_git_root(workspace_root);
-        let (statuses, changed) = read_file_statuses(workspace_root, self.git_root.as_deref());
+        let (statuses, dir_statuses, changed) =
+            read_file_statuses(workspace_root, self.git_root.as_deref());
         self.file_statuses = statuses;
+        self.dir_statuses = dir_statuses;
         self.changed_files = changed;
         if self.modal.selected_file >= self.changed_files.len() {
             self.modal.selected_file = self.changed_files.len().saturating_sub(1);
@@ -240,7 +244,22 @@ impl GitState {
 
     pub fn status_for(&self, path: &Path) -> Option<GitFileStatus> {
         let canonical = canonical_key(path);
-        self.file_statuses.get(&canonical).copied()
+        if let Some(status) = self.file_statuses.get(&canonical).copied() {
+            return Some(status);
+        }
+        if let Some(status) = self.dir_statuses.get(&canonical).copied() {
+            return Some(status);
+        }
+        let git_root = self.git_root.as_deref().map(canonical_key);
+        for ancestor in canonical.ancestors().skip(1) {
+            if git_root.as_deref() == Some(ancestor) {
+                break;
+            }
+            if self.file_statuses.get(ancestor) == Some(&GitFileStatus::Untracked) {
+                return Some(GitFileStatus::Untracked);
+            }
+        }
+        None
     }
 
     /// Requests asynchronous `git blame --porcelain` for `file_path` if not cached yet.
@@ -572,26 +591,48 @@ fn read_numstat(root: &Path, staged: bool) -> HashMap<String, (usize, usize)> {
     map
 }
 
+fn status_priority(status: GitFileStatus) -> u8 {
+    match status {
+        GitFileStatus::Untracked => 1,
+        GitFileStatus::Added => 2,
+        GitFileStatus::Renamed => 3,
+        GitFileStatus::Deleted => 4,
+        GitFileStatus::Modified => 5,
+    }
+}
+
 fn read_file_statuses(
     root: &Path,
     git_root_opt: Option<&Path>,
-) -> (HashMap<PathBuf, GitFileStatus>, Vec<GitChangedFile>) {
+) -> (
+    HashMap<PathBuf, GitFileStatus>,
+    HashMap<PathBuf, GitFileStatus>,
+    Vec<GitChangedFile>,
+) {
     let mut map = HashMap::new();
+    let mut dir_map: HashMap<PathBuf, GitFileStatus> = HashMap::new();
     let mut changed = Vec::new();
     let Ok(output) = Command::new("git")
-        .args(["status", "--porcelain"])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "-uall",
+        ])
         .current_dir(root)
         .output()
     else {
-        return (map, changed);
+        return (map, dir_map, changed);
     };
     if !output.status.success() {
-        return (map, changed);
+        return (map, dir_map, changed);
     }
 
     let git_root = git_root_opt
         .map(Path::to_path_buf)
         .unwrap_or_else(|| root.to_path_buf());
+    let canonical_git_root = canonical_key(&git_root);
     let mut stats = read_numstat(&git_root, false);
     for (k, (a, r)) in read_numstat(&git_root, true) {
         let entry = stats.entry(k).or_insert((0, 0));
@@ -639,6 +680,20 @@ fn read_file_statuses(
             }
         });
 
+        for ancestor in canonical.ancestors().skip(1) {
+            if ancestor == canonical_git_root.as_path() {
+                break;
+            }
+            dir_map
+                .entry(ancestor.to_path_buf())
+                .and_modify(|existing| {
+                    if status_priority(status) > status_priority(*existing) {
+                        *existing = status;
+                    }
+                })
+                .or_insert(status);
+        }
+
         map.insert(canonical.clone(), status);
         changed.push(GitChangedFile {
             path: canonical,
@@ -656,7 +711,7 @@ fn read_file_statuses(
             .cmp(&a.staged)
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
-    (map, changed)
+    (map, dir_map, changed)
 }
 
 /// Computes per-line git diff markers (0-indexed line numbers) for gutter indicators.
@@ -1113,5 +1168,55 @@ summary Version of file
                 .inline_lens(IconMode::Unicode)
                 .contains("Uncommitted")
         );
+    }
+
+    #[test]
+    fn untracked_nested_directory_marks_parent_dirs_and_files_as_untracked() {
+        let dir =
+            std::env::temp_dir().join(format!("nimodo_git_nested_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("design/assets")).expect("mkdir design/assets");
+        fs::create_dir_all(dir.join("design/previews/mobile")).expect("mkdir previews/mobile");
+
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run(&["init"]);
+        run(&["config", "user.email", "test@nimodo.local"]);
+        run(&["config", "user.name", "Nimodo Test"]);
+        fs::write(dir.join("README.md"), "# demo\n").expect("write readme");
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "init"]);
+
+        let photo = dir.join("design/assets/photo.jpg");
+        let card = dir.join("design/previews/mobile/card.png");
+        fs::write(&photo, "fake-jpg").expect("write photo");
+        fs::write(&card, "fake-png").expect("write card");
+
+        let git = GitState::refresh(&dir);
+        assert_eq!(git.status_for(&dir.join("README.md")), None);
+        for p in [
+            dir.join("design"),
+            dir.join("design/assets"),
+            photo,
+            dir.join("design/previews"),
+            dir.join("design/previews/mobile"),
+            card,
+        ] {
+            assert_eq!(
+                git.status_for(&p),
+                Some(GitFileStatus::Untracked),
+                "expected Untracked for {}",
+                p.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

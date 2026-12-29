@@ -1,3 +1,4 @@
+pub mod graphics;
 pub mod view;
 
 use std::collections::HashMap;
@@ -20,7 +21,7 @@ use crate::shared::path::find_binary;
 
 const MAX_VIDEO_FRAMES: usize = 90;
 const VIDEO_PREVIEW_FPS: f32 = 10.0;
-const MAX_RASTER_DIM: u32 = 1280;
+const MAX_RASTER_DIM: u32 = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -101,6 +102,15 @@ pub struct MediaToolbarGeometry {
     pub canvas_area: Rect,
 }
 
+type CachedNativeImage = (
+    graphics::NativePlacementKey,
+    u16,
+    u16,
+    u16,
+    u16,
+    Arc<Vec<u8>>,
+);
+
 pub struct MediaEntry {
     pub kind: MediaKind,
     pub state: Arc<Mutex<MediaLoadState>>,
@@ -115,6 +125,8 @@ pub struct MediaEntry {
     pub show_info: bool,
     /// Cached anti-aliased resized frame `(frame_index, dst_w, dst_h, image)` for crisp half-block rendering.
     pub cached_scaled: Option<(usize, u32, u32, RgbaImage)>,
+    /// Cached lossless PNG payload for Kitty Graphics Protocol rendering.
+    pub cached_native: Option<CachedNativeImage>,
 }
 
 impl MediaEntry {
@@ -131,6 +143,7 @@ impl MediaEntry {
             checkerboard: matches!(kind, MediaKind::Image | MediaKind::Svg | MediaKind::Gif),
             show_info: true,
             cached_scaled: None,
+            cached_native: None,
         }
     }
 
@@ -217,6 +230,9 @@ impl MediaEntry {
 pub struct MediaViewerState {
     pub entries: HashMap<PathBuf, MediaEntry>,
     pub geometry: MediaToolbarGeometry,
+    pub native_protocol: graphics::NativeImageProtocol,
+    pub pending_native: Vec<graphics::PendingNativeImage>,
+    displayed_native_keys: Vec<graphics::NativePlacementKey>,
     dirty: Arc<AtomicBool>,
 }
 
@@ -231,8 +247,38 @@ impl MediaViewerState {
         Self {
             entries: HashMap::new(),
             geometry: MediaToolbarGeometry::default(),
+            native_protocol: graphics::NativeImageProtocol::None,
+            pending_native: Vec::new(),
+            displayed_native_keys: Vec::new(),
             dirty: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.pending_native.clear();
+    }
+
+    pub fn queue_native_image(&mut self, img: graphics::PendingNativeImage) {
+        self.pending_native.push(img);
+    }
+
+    pub fn flush_native_graphics<W: std::io::Write>(&mut self, out: &mut W) -> std::io::Result<()> {
+        if self.native_protocol == graphics::NativeImageProtocol::None {
+            return Ok(());
+        }
+        let next_keys: Vec<_> = self.pending_native.iter().map(|i| i.key.clone()).collect();
+        if next_keys == self.displayed_native_keys {
+            return Ok(());
+        }
+        if !self.displayed_native_keys.is_empty() || !next_keys.is_empty() {
+            graphics::write_kitty_delete_all(out)?;
+        }
+        for img in &self.pending_native {
+            graphics::write_kitty_image(out, img)?;
+        }
+        out.flush()?;
+        self.displayed_native_keys = next_keys;
+        Ok(())
     }
 
     pub fn take_dirty(&self) -> bool {

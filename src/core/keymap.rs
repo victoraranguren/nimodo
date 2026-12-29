@@ -112,7 +112,7 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
         category: "Diagnostics",
     },
     ShortcutEntry {
-        keys: "Ctrl+Space",
+        keys: "Ctrl+Space / Alt+/",
         label: "LSP Autocomplete Suggestions",
         category: "LSP",
     },
@@ -127,9 +127,14 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
         category: "LSP",
     },
     ShortcutEntry {
-        keys: "Alt+Backspace",
-        label: "Jump Back to Previous Location",
-        category: "LSP",
+        keys: "Mouse Back / Alt+Backspace / Alt+,",
+        label: "Navigate Back in History",
+        category: "Navigation",
+    },
+    ShortcutEntry {
+        keys: "Mouse Forward / Alt+.",
+        label: "Navigate Forward in History",
+        category: "Navigation",
     },
     ShortcutEntry {
         keys: "Ctrl+O / Ctrl+Shift+O",
@@ -228,11 +233,45 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
     },
 ];
 
+/// Returns `true` when `event` represents `Ctrl+\`` or `Ctrl+J`.
+///
+/// In terminals without the Kitty Keyboard Protocol (`enhanced_keys == false`,
+/// e.g. Konsole 25.04, GNOME Terminal, xterm, tmux), `Ctrl+\`` emits raw `0x00`
+/// (`NUL`), which `crossterm` decodes as `Ctrl+Space` (`KeyCode::Char(' ')` with
+/// `CONTROL`) or `KeyCode::Null`. Treat that encoding as `ToggleTerminal` so
+/// `Ctrl+\`` opens and closes the integrated terminal reliably everywhere.
+pub fn is_toggle_terminal_key(event: KeyEvent, enhanced_keys: bool) -> bool {
+    if event.kind == KeyEventKind::Release {
+        return false;
+    }
+    let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = event.modifiers.contains(KeyModifiers::ALT);
+    if alt {
+        return false;
+    }
+    if ctrl && matches!(event.code, KeyCode::Char('`') | KeyCode::Char('j')) {
+        return true;
+    }
+    if !enhanced_keys {
+        if matches!(event.code, KeyCode::Null) {
+            return true;
+        }
+        if ctrl && matches!(event.code, KeyCode::Char(' ')) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Translates a terminal key event into a VS Code workbench action.
 /// Supports both modern Kitty Keyboard Protocol events and classic terminal encodings.
-pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
+pub fn map_editor_key(event: KeyEvent, enhanced_keys: bool) -> Option<Action> {
     if event.kind == KeyEventKind::Release {
         return None;
+    }
+
+    if is_toggle_terminal_key(event, enhanced_keys) {
+        return Some(Action::ToggleTerminal);
     }
 
     let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
@@ -342,9 +381,13 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
             KeyCode::Down => return Some(Action::MoveLineDown),
             KeyCode::Left => return Some(Action::PrevTab),
             KeyCode::Right => return Some(Action::NextTab),
+            KeyCode::Backspace if shift => return Some(Action::JumpForward),
             KeyCode::Backspace => return Some(Action::JumpBack),
+            KeyCode::Char(',') => return Some(Action::JumpBack),
+            KeyCode::Char('.') => return Some(Action::JumpForward),
             KeyCode::Enter => return Some(Action::Web3QuickFix),
             KeyCode::Char('h') | KeyCode::Char('H') => return Some(Action::ShowHover),
+            KeyCode::Char('/') => return Some(Action::TriggerCompletion),
             KeyCode::Char('z') | KeyCode::Char('Z') => return Some(Action::ToggleWordWrap),
             KeyCode::Char('b') | KeyCode::Char('B') => return Some(Action::ToggleBlockchainMode),
             KeyCode::Char('d') | KeyCode::Char('D') => return Some(Action::OpenFileGitDiff),
@@ -395,9 +438,12 @@ pub fn map_editor_key(event: KeyEvent) -> Option<Action> {
 
 /// Checks global workbench shortcuts that should work even while focus is in the Explorer
 /// (or partially in the terminal).
-pub fn map_global_shortcut(event: KeyEvent) -> Option<Action> {
+pub fn map_global_shortcut(event: KeyEvent, enhanced_keys: bool) -> Option<Action> {
     if event.kind == KeyEventKind::Release {
         return None;
+    }
+    if is_toggle_terminal_key(event, enhanced_keys) {
+        return Some(Action::ToggleTerminal);
     }
     let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
     let shift = event.modifiers.contains(KeyModifiers::SHIFT);
@@ -434,6 +480,10 @@ pub fn map_global_shortcut(event: KeyEvent) -> Option<Action> {
             KeyCode::Char('-') => return Some(Action::ZoomOut),
             KeyCode::Char('0') => return Some(Action::ZoomReset),
             KeyCode::Char('q') => return Some(Action::Quit),
+            KeyCode::Char('w') => return Some(Action::CloseTab),
+            KeyCode::Char('n') => return Some(Action::NewFile),
+            KeyCode::Tab => return Some(Action::NextTab),
+            KeyCode::BackTab => return Some(Action::PrevTab),
             KeyCode::Char('s') if shift => return Some(Action::SaveAll),
             KeyCode::Char('S') => return Some(Action::SaveAll),
             KeyCode::Char('s') => return Some(Action::Save),
@@ -448,6 +498,12 @@ pub fn map_global_shortcut(event: KeyEvent) -> Option<Action> {
         match event.code {
             KeyCode::Left if shift => return Some(Action::NarrowSidebar),
             KeyCode::Right if shift => return Some(Action::WidenSidebar),
+            KeyCode::Left => return Some(Action::PrevTab),
+            KeyCode::Right => return Some(Action::NextTab),
+            KeyCode::Backspace if shift => return Some(Action::JumpForward),
+            KeyCode::Backspace => return Some(Action::JumpBack),
+            KeyCode::Char(',') => return Some(Action::JumpBack),
+            KeyCode::Char('.') => return Some(Action::JumpForward),
             KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::OpenThemePicker),
             KeyCode::Char('d') | KeyCode::Char('D') => return Some(Action::OpenFileGitDiff),
             KeyCode::Char('\\') => return Some(Action::FocusOtherSplit),
@@ -465,24 +521,113 @@ mod tests {
     #[test]
     fn maps_vscode_core_shortcuts() {
         let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-        assert_eq!(map_editor_key(ctrl_s), Some(Action::Save));
+        assert_eq!(map_editor_key(ctrl_s, false), Some(Action::Save));
+        assert_eq!(map_editor_key(ctrl_s, true), Some(Action::Save));
 
         let ctrl_shift_p = KeyEvent::new(
             KeyCode::Char('p'),
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         );
         assert_eq!(
-            map_editor_key(ctrl_shift_p),
+            map_editor_key(ctrl_shift_p, false),
             Some(Action::OpenCommandPalette)
         );
 
         let shift_right = KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT);
         assert_eq!(
-            map_editor_key(shift_right),
+            map_editor_key(shift_right, false),
             Some(Action::MoveRight { select: true })
         );
 
         let plain_char = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
-        assert_eq!(map_editor_key(plain_char), Some(Action::InsertChar('a')));
+        assert_eq!(
+            map_editor_key(plain_char, false),
+            Some(Action::InsertChar('a'))
+        );
+    }
+
+    #[test]
+    fn ctrl_backtick_legacy_nul_toggles_terminal_without_kitty_protocol() {
+        let ctrl_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL);
+        let null_key = KeyEvent::new(KeyCode::Null, KeyModifiers::NONE);
+        let ctrl_backtick = KeyEvent::new(KeyCode::Char('`'), KeyModifiers::CONTROL);
+        let ctrl_j = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        let alt_slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT);
+
+        for ev in [ctrl_space, null_key, ctrl_backtick, ctrl_j] {
+            assert!(is_toggle_terminal_key(ev, false));
+            assert_eq!(map_editor_key(ev, false), Some(Action::ToggleTerminal));
+            assert_eq!(map_global_shortcut(ev, false), Some(Action::ToggleTerminal));
+        }
+
+        assert_eq!(
+            map_editor_key(alt_slash, false),
+            Some(Action::TriggerCompletion)
+        );
+    }
+
+    #[test]
+    fn ctrl_space_triggers_completion_with_kitty_protocol() {
+        let ctrl_backtick = KeyEvent::new(KeyCode::Char('`'), KeyModifiers::CONTROL);
+        let ctrl_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL);
+        let alt_slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT);
+
+        assert!(is_toggle_terminal_key(ctrl_backtick, true));
+        assert_eq!(
+            map_editor_key(ctrl_backtick, true),
+            Some(Action::ToggleTerminal)
+        );
+
+        assert!(!is_toggle_terminal_key(ctrl_space, true));
+        assert_eq!(
+            map_editor_key(ctrl_space, true),
+            Some(Action::TriggerCompletion)
+        );
+        assert_eq!(map_global_shortcut(ctrl_space, true), None);
+
+        assert_eq!(
+            map_editor_key(alt_slash, true),
+            Some(Action::TriggerCompletion)
+        );
+    }
+
+    #[test]
+    fn maps_navigation_back_and_forward_shortcuts() {
+        let alt_comma = KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT);
+        let alt_dot = KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT);
+        let alt_bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT);
+        let alt_shift_bs =
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT | KeyModifiers::SHIFT);
+
+        assert_eq!(map_editor_key(alt_comma, false), Some(Action::JumpBack));
+        assert_eq!(map_editor_key(alt_bs, false), Some(Action::JumpBack));
+        assert_eq!(map_editor_key(alt_dot, false), Some(Action::JumpForward));
+        assert_eq!(
+            map_editor_key(alt_shift_bs, false),
+            Some(Action::JumpForward)
+        );
+
+        assert_eq!(
+            map_global_shortcut(alt_comma, false),
+            Some(Action::JumpBack)
+        );
+        assert_eq!(map_global_shortcut(alt_bs, false), Some(Action::JumpBack));
+        assert_eq!(
+            map_global_shortcut(alt_dot, false),
+            Some(Action::JumpForward)
+        );
+        assert_eq!(
+            map_global_shortcut(alt_shift_bs, false),
+            Some(Action::JumpForward)
+        );
+    }
+
+    #[test]
+    fn ctrl_w_closes_tab_globally() {
+        let ctrl_w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(map_editor_key(ctrl_w, false), Some(Action::CloseTab));
+        assert_eq!(map_editor_key(ctrl_w, true), Some(Action::CloseTab));
+        assert_eq!(map_global_shortcut(ctrl_w, false), Some(Action::CloseTab));
+        assert_eq!(map_global_shortcut(ctrl_w, true), Some(Action::CloseTab));
     }
 }

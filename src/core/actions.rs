@@ -69,6 +69,7 @@ pub enum Action {
     ShowHover,
     GoToDefinition,
     JumpBack,
+    JumpForward,
     OpenExtensions,
     OpenGitDiff,
     OpenFileGitDiff,

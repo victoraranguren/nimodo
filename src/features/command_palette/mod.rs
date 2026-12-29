@@ -251,7 +251,7 @@ impl CommandPaletteState {
             cmd(
                 "LSP",
                 "Trigger Autocomplete Suggestions",
-                "Ctrl+Space",
+                "Ctrl+Space / Alt+/",
                 Action::TriggerCompletion,
             ),
             cmd(
@@ -267,10 +267,16 @@ impl CommandPaletteState {
                 Action::ShowHover,
             ),
             cmd(
-                "LSP",
+                "Navigation",
                 "Jump Back to Previous Location",
-                "Alt+Backspace",
+                "Mouse Back / Alt+,",
                 Action::JumpBack,
+            ),
+            cmd(
+                "Navigation",
+                "Navigate Forward in History",
+                "Mouse Forward / Alt+.",
+                Action::JumpForward,
             ),
             cmd(
                 "Explorer",

@@ -15,6 +15,7 @@ use crate::features::editor::highlight::StyledSegment;
 use crate::features::editor::{EditorState, TabHit, WelcomeAction};
 use crate::features::git::{GitBlameInfo, GitLineDiff};
 use crate::features::media_viewer::MediaViewerState;
+use crate::features::media_viewer::graphics::NativeImageProtocol;
 use crate::features::media_viewer::view::render_media_viewer;
 use crate::shared::icon_theme::VsCodeIconTheme;
 use crate::shared::icons::{
@@ -37,6 +38,7 @@ pub fn render_editor(
     error_lens: bool,
     theme: &Theme,
     focused: bool,
+    allow_native_media: bool,
     icon_mode: IconMode,
     icon_theme: Option<&VsCodeIconTheme>,
 ) -> Option<(u16, u16)> {
@@ -85,9 +87,12 @@ pub fn render_editor(
 
     editor.geometry.text_area = primary_area;
 
+    let use_native_media =
+        allow_native_media && media.native_protocol == NativeImageProtocol::Kitty;
+
     if let Some(sec_rect) = secondary_area {
         editor.geometry.secondary_area = sec_rect;
-        render_secondary_split_pane(frame, sec_rect, editor, media, theme);
+        render_secondary_split_pane(frame, sec_rect, editor, media, theme, use_native_media);
     }
 
     // Core Media Viewer tab: render images, SVG, animated GIFs, or video frames right in the pane.
@@ -97,7 +102,20 @@ pub fn render_editor(
     {
         let file_name = active_doc.title.clone();
         if let Some(entry) = media.get_mut(&path) {
-            media.geometry = render_media_viewer(frame, primary_area, entry, &file_name, theme);
+            let (geom, pending) = render_media_viewer(
+                frame,
+                primary_area,
+                entry,
+                &path,
+                &file_name,
+                theme,
+                use_native_media,
+                1,
+            );
+            media.geometry = geom;
+            if let Some(img) = pending {
+                media.queue_native_image(img);
+            }
             return None;
         }
     }
@@ -131,6 +149,7 @@ fn render_secondary_split_pane(
     editor: &mut EditorState,
     media: &mut MediaViewerState,
     theme: &Theme,
+    use_native_media: bool,
 ) {
     let sec_idx = editor
         .secondary_active
@@ -156,7 +175,19 @@ fn render_secondary_split_pane(
         && let Some(entry) = media.get_mut(&path)
     {
         let file_name = doc.title.clone();
-        let _ = render_media_viewer(frame, inner, entry, &file_name, theme);
+        let (_, pending) = render_media_viewer(
+            frame,
+            inner,
+            entry,
+            &path,
+            &file_name,
+            theme,
+            use_native_media,
+            2,
+        );
+        if let Some(img) = pending {
+            media.queue_native_image(img);
+        }
         return;
     }
 
