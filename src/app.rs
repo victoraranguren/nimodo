@@ -129,6 +129,7 @@ pub struct App {
     resizing_sidebar: bool,
     last_click: Option<(Instant, u16, u16, u8)>,
     dragging_editor: bool,
+    dragging_h_scrollbar: bool,
     dragging_terminal: bool,
     last_ext_searched_query: String,
 }
@@ -232,6 +233,7 @@ impl App {
             resizing_sidebar: false,
             last_click: None,
             dragging_editor: false,
+            dragging_h_scrollbar: false,
             dragging_terminal: false,
             last_ext_searched_query: String::new(),
         };
@@ -2099,6 +2101,7 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.dragging_editor = false;
+                self.dragging_h_scrollbar = false;
 
                 // 0. Always-clickable `[× Quit]` button on Tab Bar / Welcome Screen.
                 if contains_point(self.editor.geometry.quit_button_rect, col, row) {
@@ -2470,8 +2473,21 @@ impl App {
                     return;
                 }
 
+                // 5d. Horizontal scrollbar click/drag.
+                if contains_point(self.editor.geometry.h_scrollbar_rect, col, row) {
+                    self.focus = Focus::Editor;
+                    self.dragging_h_scrollbar = true;
+                    self.scrub_h_scrollbar(col);
+                    return;
+                }
+
                 // 6. Editor code canvas click (Ctrl+Click = LSP Go to Definition, Alt+Click = Multi-Cursor, Gutter = Git Diff).
                 if contains_point(self.editor.geometry.text_area, col, row) {
+                    if self.editor.geometry.h_scrollbar_rect.width > 0
+                        && row == self.editor.geometry.h_scrollbar_rect.y
+                    {
+                        return;
+                    }
                     self.focus = Focus::Editor;
                     self.lsp.close_popups();
                     let click_count = self.record_click(col, row);
@@ -2622,6 +2638,10 @@ impl App {
                     }
                     return;
                 }
+                if self.dragging_h_scrollbar {
+                    self.scrub_h_scrollbar(col);
+                    return;
+                }
                 if self.dragging_editor && contains_point(self.editor.geometry.text_area, col, row)
                 {
                     let (target_line, target_col) = self.screen_to_doc_pos(col, row);
@@ -2641,6 +2661,7 @@ impl App {
                     self.terminal.end_mouse_selection();
                 }
                 self.dragging_editor = false;
+                self.dragging_h_scrollbar = false;
             }
             MouseEventKind::ScrollUp => {
                 if self.explorer.visible
@@ -2675,8 +2696,19 @@ impl App {
                             entry.zoom_in();
                         }
                     }
-                } else if let Some(doc) = self.editor.active_doc_mut() {
-                    doc.scroll_viewport_by(-4);
+                } else {
+                    let word_wrap = self.editor.word_wrap;
+                    let max_scroll_x = self.editor.geometry.max_scroll_x;
+                    if let Some(doc) = self.editor.active_doc_mut() {
+                        if mouse.modifiers.contains(KeyModifiers::SHIFT)
+                            && !word_wrap
+                            && max_scroll_x > 0
+                        {
+                            doc.scroll_horizontal_by(-6, max_scroll_x);
+                        } else {
+                            doc.scroll_viewport_by(-4);
+                        }
+                    }
                 }
             }
             MouseEventKind::ScrollDown => {
@@ -2712,8 +2744,43 @@ impl App {
                             entry.zoom_out();
                         }
                     }
-                } else if let Some(doc) = self.editor.active_doc_mut() {
-                    doc.scroll_viewport_by(4);
+                } else {
+                    let word_wrap = self.editor.word_wrap;
+                    let max_scroll_x = self.editor.geometry.max_scroll_x;
+                    if let Some(doc) = self.editor.active_doc_mut() {
+                        if mouse.modifiers.contains(KeyModifiers::SHIFT)
+                            && !word_wrap
+                            && max_scroll_x > 0
+                        {
+                            doc.scroll_horizontal_by(6, max_scroll_x);
+                        } else {
+                            doc.scroll_viewport_by(4);
+                        }
+                    }
+                }
+            }
+            MouseEventKind::ScrollLeft => {
+                let is_media = self.editor.active_doc().is_some_and(|d| d.media_preview);
+                let word_wrap = self.editor.word_wrap;
+                let max_scroll_x = self.editor.geometry.max_scroll_x;
+                if !is_media
+                    && !word_wrap
+                    && max_scroll_x > 0
+                    && let Some(doc) = self.editor.active_doc_mut()
+                {
+                    doc.scroll_horizontal_by(-6, max_scroll_x);
+                }
+            }
+            MouseEventKind::ScrollRight => {
+                let is_media = self.editor.active_doc().is_some_and(|d| d.media_preview);
+                let word_wrap = self.editor.word_wrap;
+                let max_scroll_x = self.editor.geometry.max_scroll_x;
+                if !is_media
+                    && !word_wrap
+                    && max_scroll_x > 0
+                    && let Some(doc) = self.editor.active_doc_mut()
+                {
+                    doc.scroll_horizontal_by(6, max_scroll_x);
                 }
             }
             _ => {}
@@ -3097,6 +3164,23 @@ impl App {
             return (doc_line, start_col + rel_col);
         }
         (doc.scroll_y + rel_row, doc.scroll_x + rel_col)
+    }
+
+    fn scrub_h_scrollbar(&mut self, col: u16) {
+        let rect = self.editor.geometry.h_scrollbar_rect;
+        let max_scroll_x = self.editor.geometry.max_scroll_x;
+        if rect.width == 0 || max_scroll_x == 0 {
+            return;
+        }
+        let rel = col.saturating_sub(rect.x) as usize;
+        let denom = (rect.width as usize).saturating_sub(1);
+        let target = (rel * max_scroll_x)
+            .checked_div(denom)
+            .unwrap_or(0)
+            .min(max_scroll_x);
+        if let Some(doc) = self.editor.active_doc_mut() {
+            doc.set_scroll_x(target, max_scroll_x);
+        }
     }
 
     pub fn dispatch(&mut self, action: Action) {
@@ -6276,6 +6360,97 @@ mod tests {
             app.editor.active_doc().map(|d| d.title.as_str()),
             Some("hello.txt")
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn horizontal_scrollbar_appears_on_long_lines_and_scrolls_via_wheel_and_drag() {
+        use std::fs;
+
+        let base = std::env::temp_dir().join(format!("nimodo_hscroll_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("base");
+        let file = base.join("long.txt");
+        let long_line = "x".repeat(200);
+        fs::write(&file, format!("{long_line}\nshort\n")).expect("write");
+
+        let mut app = App::new(
+            base.clone(),
+            Some(file),
+            Some(ThemeId::OneDarkPro),
+            Some(IconMode::Ascii),
+            Some(false),
+        );
+        app.config.lint_on_save = false;
+        app.config.git_blame = false;
+        app.explorer.visible = false;
+
+        let backend = TestBackend::new(60, 20);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("render");
+
+        let h_sb = app.editor.geometry.h_scrollbar_rect;
+        let max_sx = app.editor.geometry.max_scroll_x;
+        assert!(h_sb.width > 0, "expected horizontal scrollbar to appear");
+        assert!(max_sx > 100, "expected large max_scroll_x, got {max_sx}");
+
+        // Native horizontal scroll right persists after re-render.
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollRight,
+            column: h_sb.x + 2,
+            row: h_sb.y.saturating_sub(2),
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| app.render(f)).expect("render");
+        let after_right = app.editor.active_doc().expect("doc").scroll_x;
+        assert_eq!(after_right, 6);
+
+        // Shift + ScrollDown also scrolls horizontally.
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: h_sb.x + 2,
+            row: h_sb.y.saturating_sub(2),
+            modifiers: KeyModifiers::SHIFT,
+        }));
+        terminal.draw(|f| app.render(f)).expect("render");
+        let after_shift_down = app.editor.active_doc().expect("doc").scroll_x;
+        assert_eq!(after_shift_down, 12);
+
+        // Clicking near right end jumps near max_scroll_x.
+        let click_col = h_sb.x + h_sb.width.saturating_sub(1);
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: click_col,
+            row: h_sb.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: click_col,
+            row: h_sb.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| app.render(f)).expect("render");
+        let after_click = app.editor.active_doc().expect("doc").scroll_x;
+        assert_eq!(after_click, max_sx);
+
+        // ScrollLeft decreases scroll_x.
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollLeft,
+            column: h_sb.x + 2,
+            row: h_sb.y.saturating_sub(2),
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| app.render(f)).expect("render");
+        let after_left = app.editor.active_doc().expect("doc").scroll_x;
+        assert_eq!(after_left, max_sx - 6);
+
+        // Enabling word wrap hides the horizontal scrollbar and resets scroll_x to 0.
+        app.dispatch(Action::ToggleWordWrap);
+        terminal.draw(|f| app.render(f)).expect("render");
+        assert_eq!(app.editor.geometry.h_scrollbar_rect.width, 0);
+        assert_eq!(app.editor.active_doc().expect("doc").scroll_x, 0);
 
         let _ = fs::remove_dir_all(&base);
     }
