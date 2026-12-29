@@ -46,6 +46,8 @@ pub fn render_editor(
     editor.geometry.tab_hits.clear();
     editor.geometry.welcome_actions.clear();
     editor.geometry.quit_button_rect = Rect::default();
+    editor.geometry.h_scrollbar_rect = Rect::default();
+    editor.geometry.max_scroll_x = 0;
     media.geometry = Default::default();
 
     if editor.docs.is_empty() {
@@ -443,8 +445,7 @@ fn render_code_canvas(
     focused: bool,
     icon_mode: IconMode,
 ) -> Option<(u16, u16)> {
-    let visible_height = area.height as usize;
-    if visible_height == 0 || area.width == 0 {
+    if area.height == 0 || area.width == 0 {
         return None;
     }
 
@@ -466,17 +467,41 @@ fn render_code_canvas(
     }
 
     let word_wrap = editor.word_wrap;
-    let (line_count, gutter_width, tab_size) = {
+    let (line_count, gutter_width, tab_size, max_line_w) = {
         let doc = editor.active_doc()?;
         let lc = doc.line_count();
         let digits = lc.to_string().len().max(3);
         // Format: ` ` + git_sign(1) + ` ` + line_num(digits) + ` │ `
-        (lc, (digits + 5) as u16, doc.tab_size.max(1))
+        (
+            lc,
+            (digits + 5) as u16,
+            doc.tab_size.max(1),
+            doc.max_visual_line_width(),
+        )
     };
+    let prelim_v_sb = line_count > area.height as usize && area.width > gutter_width + 4;
+    let prelim_sb_w: u16 = if prelim_v_sb { 1 } else { 0 };
+    let prelim_code_w = (area.width.saturating_sub(gutter_width + prelim_sb_w) as usize).max(1);
+    let show_h_scrollbar = !word_wrap
+        && max_line_w > prelim_code_w
+        && area.height > 2
+        && area.width > gutter_width + 4;
+    let h_sb_h: u16 = if show_h_scrollbar { 1 } else { 0 };
+    let visible_height = area.height.saturating_sub(h_sb_h) as usize;
+    if visible_height == 0 {
+        return None;
+    }
+
     let show_scrollbar = line_count > visible_height && area.width > gutter_width + 4;
     let scrollbar_w: u16 = if show_scrollbar { 1 } else { 0 };
     editor.geometry.gutter_width = gutter_width;
     let code_width = (area.width.saturating_sub(gutter_width + scrollbar_w) as usize).max(1);
+    let max_scroll_x = if show_h_scrollbar {
+        max_line_w.saturating_sub(code_width).saturating_add(4)
+    } else {
+        0
+    };
+    editor.geometry.max_scroll_x = max_scroll_x;
 
     let (scroll_y, scroll_x, cursor, selections, extra_cursors, bracket_pair, git_diffs, end_line) = {
         let doc = editor.active_doc_mut()?;
@@ -484,6 +509,9 @@ fn render_code_canvas(
             doc.scroll_x = 0;
         }
         doc.ensure_cursor_visible(visible_height, code_width);
+        if !word_wrap {
+            doc.scroll_x = doc.scroll_x.min(max_scroll_x);
+        }
         let end = (doc.scroll_y + visible_height)
             .min(line_count)
             .saturating_sub(1);
@@ -855,7 +883,7 @@ fn render_code_canvas(
         area.x,
         area.y,
         area.width.saturating_sub(scrollbar_w),
-        area.height,
+        visible_height as u16,
     );
     let canvas = Paragraph::new(rendered_lines).style(Style::default().bg(theme.bg));
     frame.render_widget(canvas, canvas_rect);
@@ -865,7 +893,7 @@ fn render_code_canvas(
             area.x + area.width.saturating_sub(1),
             area.y,
             1,
-            area.height,
+            visible_height as u16,
         );
         let thumb_h =
             ((visible_height * visible_height) / line_count.max(1)).clamp(1, visible_height);
@@ -884,6 +912,58 @@ fn render_code_canvas(
             })
             .collect();
         frame.render_widget(Paragraph::new(sb_lines), sb_rect);
+    }
+
+    if show_h_scrollbar {
+        let h_y = area.y + visible_height as u16;
+        let gutter_corner = Rect::new(area.x, h_y, gutter_width, 1);
+        frame.render_widget(
+            Paragraph::new(" ".repeat(gutter_width as usize)).style(Style::default().bg(theme.bg)),
+            gutter_corner,
+        );
+
+        let h_track_rect = Rect::new(area.x + gutter_width, h_y, code_width as u16, 1);
+        editor.geometry.h_scrollbar_rect = h_track_rect;
+        let track_w = code_width;
+        let content_w = max_line_w.max(1);
+        let thumb_w = (track_w * track_w)
+            .checked_div(content_w)
+            .unwrap_or(track_w)
+            .clamp(2.min(track_w), track_w);
+        let max_left = track_w.saturating_sub(thumb_w);
+        let thumb_left = (scroll_x * max_left).checked_div(max_scroll_x).unwrap_or(0);
+        let mut h_spans: Vec<Span> = Vec::with_capacity(3);
+        if thumb_left > 0 {
+            h_spans.push(Span::styled(
+                "─".repeat(thumb_left),
+                Style::default().fg(theme.border).bg(theme.bg),
+            ));
+        }
+        if thumb_w > 0 {
+            h_spans.push(Span::styled(
+                "━".repeat(thumb_w),
+                Style::default().fg(theme.accent).bg(theme.bg),
+            ));
+        }
+        let right_len = track_w.saturating_sub(thumb_left + thumb_w);
+        if right_len > 0 {
+            h_spans.push(Span::styled(
+                "─".repeat(right_len),
+                Style::default().fg(theme.border).bg(theme.bg),
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(h_spans)).style(Style::default().bg(theme.bg)),
+            h_track_rect,
+        );
+
+        if show_scrollbar {
+            let br_corner = Rect::new(area.x + area.width.saturating_sub(1), h_y, 1, 1);
+            frame.render_widget(
+                Paragraph::new(" ").style(Style::default().bg(theme.bg)),
+                br_corner,
+            );
+        }
     }
 
     hardware_cursor

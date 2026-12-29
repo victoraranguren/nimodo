@@ -23,6 +23,8 @@ pub struct EditorGeometry {
     pub text_area: Rect,
     pub secondary_area: Rect,
     pub gutter_width: u16,
+    pub h_scrollbar_rect: Rect,
+    pub max_scroll_x: usize,
     /// Maps visible screen row -> `(doc_line, start_char_col)` for wrapped/unwrapped click accuracy.
     pub row_map: Vec<(usize, usize)>,
     pub welcome_actions: Vec<(Rect, WelcomeAction)>,

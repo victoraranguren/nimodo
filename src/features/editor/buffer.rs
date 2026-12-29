@@ -1287,6 +1287,54 @@ impl Document {
         }
     }
 
+    /// Computes the maximum visual column width across up to 5,000 lines centered on `scroll_y`.
+    pub fn max_visual_line_width(&self) -> usize {
+        let total = self.line_count();
+        if total == 0 {
+            return 0;
+        }
+        let tab_w = self.tab_size.max(1);
+        let (start, end) = if total <= 5_000 {
+            (0, total)
+        } else {
+            let s = self.scroll_y.saturating_sub(2_500);
+            let e = (s + 5_000).min(total);
+            let s = e.saturating_sub(5_000);
+            (s, e)
+        };
+        let mut max_w = 0usize;
+        for line_idx in start..end {
+            let mut w = 0usize;
+            for ch in self.rope.line(line_idx).chars() {
+                if ch == '\n' || ch == '\r' {
+                    continue;
+                }
+                w += if ch == '\t' { tab_w } else { 1 };
+            }
+            if w > max_w {
+                max_w = w;
+            }
+        }
+        max_w
+    }
+
+    pub fn scroll_horizontal_by(&mut self, delta: isize, max_scroll_x: usize) {
+        self.follow_cursor = false;
+        if delta < 0 {
+            self.scroll_x = self.scroll_x.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.scroll_x = self
+                .scroll_x
+                .saturating_add(delta as usize)
+                .min(max_scroll_x);
+        }
+    }
+
+    pub fn set_scroll_x(&mut self, target: usize, max_scroll_x: usize) {
+        self.follow_cursor = false;
+        self.scroll_x = target.min(max_scroll_x);
+    }
+
     pub fn ensure_cursor_visible(&mut self, viewport_height: usize, viewport_width: usize) {
         if !self.follow_cursor {
             let max_scroll = self.line_count().saturating_sub(1);
