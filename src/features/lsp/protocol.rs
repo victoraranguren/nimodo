@@ -106,6 +106,7 @@ pub fn language_id_for_path(path: &Path) -> Option<&'static str> {
         "go" => Some("go"),
         "sol" => Some("solidity"),
         "py" => Some("python"),
+        "css" => Some("css"),
         _ => None,
     }
 }
@@ -118,6 +119,7 @@ pub fn server_group_for_language(lang_id: &str) -> &'static str {
         "go" => "go",
         "solidity" => "solidity",
         "python" => "python",
+        "css" => "tailwind",
         _ => "unknown",
     }
 }

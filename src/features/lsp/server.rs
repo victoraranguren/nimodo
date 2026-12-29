@@ -162,6 +162,7 @@ pub fn resolve_server_command(group: &str) -> Option<(&'static str, &'static [&'
             ("vscode-solidity-server", &["--stdio"]),
         ],
         "python" => &[("pyright-langserver", &["--stdio"]), ("pylsp", &[])],
+        "tailwind" => &[("tailwindcss-language-server", &["--stdio"])],
         _ => &[],
     };
 

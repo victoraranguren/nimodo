@@ -42,6 +42,16 @@ pub const SHORTCUT_REFERENCE: &[ShortcutEntry] = &[
         category: "Layout",
     },
     ShortcutEntry {
+        keys: "Ctrl+Shift+T",
+        label: "Toggle Focus Tasks Sidebar (SQLite)",
+        category: "Tasks",
+    },
+    ShortcutEntry {
+        keys: "Alt+Shift+F",
+        label: "Format Document (Biome / Prettier / rustfmt)",
+        category: "Editing",
+    },
+    ShortcutEntry {
         keys: "Ctrl+` / Ctrl+J",
         label: "Toggle Integrated Terminal",
         category: "Layout",
@@ -303,6 +313,7 @@ pub fn map_editor_key(event: KeyEvent, enhanced_keys: bool) -> Option<Action> {
             KeyCode::Char('m') | KeyCode::Char('M') => return Some(Action::ToggleProblems),
             KeyCode::Char('b') | KeyCode::Char('B') => return Some(Action::OpenBlockchainPanel),
             KeyCode::Char('s') | KeyCode::Char('S') => return Some(Action::SaveAll),
+            KeyCode::Char('t') | KeyCode::Char('T') => return Some(Action::ToggleTasks),
             KeyCode::Char('o') | KeyCode::Char('O') => return Some(Action::OpenFolderDialog),
             KeyCode::Char('z') | KeyCode::Char('Z') => return Some(Action::Redo),
             KeyCode::Char('k') | KeyCode::Char('K') => return Some(Action::DeleteLine),
@@ -329,6 +340,7 @@ pub fn map_editor_key(event: KeyEvent, enhanced_keys: bool) -> Option<Action> {
             KeyCode::Char('K') => return Some(Action::DeleteLine),
             KeyCode::Char('Z') => return Some(Action::Redo),
             KeyCode::Char('S') => return Some(Action::SaveAll),
+            KeyCode::Char('T') => return Some(Action::ToggleTasks),
             KeyCode::Char('O') => return Some(Action::OpenFolderDialog),
 
             KeyCode::Char('o') => return Some(Action::OpenFileDialog),
@@ -377,6 +389,7 @@ pub fn map_editor_key(event: KeyEvent, enhanced_keys: bool) -> Option<Action> {
             KeyCode::Down if shift => return Some(Action::DuplicateLineDown),
             KeyCode::Left if shift => return Some(Action::NarrowSidebar),
             KeyCode::Right if shift => return Some(Action::WidenSidebar),
+            KeyCode::Char('f' | 'F') if shift => return Some(Action::FormatDocument),
             KeyCode::Up => return Some(Action::MoveLineUp),
             KeyCode::Down => return Some(Action::MoveLineDown),
             KeyCode::Left => return Some(Action::PrevTab),
@@ -486,6 +499,8 @@ pub fn map_global_shortcut(event: KeyEvent, enhanced_keys: bool) -> Option<Actio
             KeyCode::BackTab => return Some(Action::PrevTab),
             KeyCode::Char('s') if shift => return Some(Action::SaveAll),
             KeyCode::Char('S') => return Some(Action::SaveAll),
+            KeyCode::Char('t') if shift => return Some(Action::ToggleTasks),
+            KeyCode::Char('T') => return Some(Action::ToggleTasks),
             KeyCode::Char('s') => return Some(Action::Save),
             KeyCode::Char('o') if shift => return Some(Action::OpenFolderDialog),
             KeyCode::Char('O') => return Some(Action::OpenFolderDialog),
@@ -629,5 +644,27 @@ mod tests {
         assert_eq!(map_editor_key(ctrl_w, true), Some(Action::CloseTab));
         assert_eq!(map_global_shortcut(ctrl_w, false), Some(Action::CloseTab));
         assert_eq!(map_global_shortcut(ctrl_w, true), Some(Action::CloseTab));
+    }
+
+    #[test]
+    fn maps_tasks_and_format_shortcuts() {
+        let ctrl_shift_t = KeyEvent::new(
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        let alt_shift_f =
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert_eq!(
+            map_editor_key(ctrl_shift_t, false),
+            Some(Action::ToggleTasks)
+        );
+        assert_eq!(
+            map_global_shortcut(ctrl_shift_t, false),
+            Some(Action::ToggleTasks)
+        );
+        assert_eq!(
+            map_editor_key(alt_shift_f, false),
+            Some(Action::FormatDocument)
+        );
     }
 }

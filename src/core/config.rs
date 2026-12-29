@@ -29,6 +29,8 @@ pub struct UserConfig {
     #[serde(default = "default_true")]
     pub lint_on_save: bool,
     #[serde(default)]
+    pub format_on_save: bool,
+    #[serde(default)]
     pub blockchain_mode: bool,
     #[serde(default)]
     pub installed_linters: Vec<String>,
@@ -56,6 +58,7 @@ impl Default for UserConfig {
             error_lens: true,
             git_blame: true,
             lint_on_save: true,
+            format_on_save: false,
             blockchain_mode: false,
             installed_linters: Vec::new(),
         }
@@ -85,6 +88,10 @@ impl UserConfig {
 
     pub fn config_path() -> PathBuf {
         Self::config_dir().join("config.json")
+    }
+
+    pub fn tasks_db_path() -> PathBuf {
+        Self::config_dir().join("tasks.db")
     }
 
     pub fn load() -> Self {

@@ -148,6 +148,7 @@ impl ExtensionsState {
         self.installed_ids.clear();
         self.installed_ids.push("nimodo.jsx-highlight".to_string());
         self.installed_ids.push("nimodo.media-viewer".to_string());
+        self.installed_ids.push("nimodo.expo-tools".to_string());
         self.installed_themes.clear();
         self.installed_icon_themes.clear();
 
@@ -267,6 +268,11 @@ impl ExtensionsState {
                 "nimodo Media Viewer is built into the core editor and always active ✓".to_string();
             return;
         }
+        if ext.id == "nimodo.expo-tools" {
+            self.status_line =
+                "nimodo Expo Tools is built into the core editor and always active ✓".to_string();
+            return;
+        }
         self.loading = true;
         self.status_line = format!("Installing {} ({})...", ext.display_name, ext.id);
 
@@ -312,6 +318,12 @@ impl ExtensionsState {
         if ext.id == "nimodo.media-viewer" {
             self.status_line =
                 "nimodo Media Viewer is a built-in core extension and cannot be uninstalled"
+                    .to_string();
+            return None;
+        }
+        if ext.id == "nimodo.expo-tools" {
+            self.status_line =
+                "nimodo Expo Tools is a built-in core extension and cannot be uninstalled"
                     .to_string();
             return None;
         }
@@ -765,7 +777,25 @@ fn infer_linter_hook(id: &str, display_name: &str) -> (Option<String>, Option<St
         );
     }
     if lower.contains("eslint") {
-        return (None, Some("eslint".to_string()), "Linter".to_string());
+        return (
+            Some("eslint".to_string()),
+            Some("eslint".to_string()),
+            "Linter (Bun)".to_string(),
+        );
+    }
+    if lower.contains("tailwind") || lower.contains("nativewind") {
+        return (
+            Some("@tailwindcss/language-server".to_string()),
+            Some("tailwind-lsp".to_string()),
+            "LSP (Bun)".to_string(),
+        );
+    }
+    if lower.contains("prettier") {
+        return (
+            Some("prettier".to_string()),
+            Some("prettier".to_string()),
+            "Formatter (Bun)".to_string(),
+        );
     }
     if lower.contains("rust-analyzer") || lower.contains("clippy") {
         return (
@@ -902,6 +932,54 @@ fn curated_extensions() -> Vec<MarketplaceExtension> {
             bun_package: None,
             linter_tag: None,
             category: "Built-in Core".to_string(),
+        },
+        MarketplaceExtension {
+            id: "nimodo.expo-tools".to_string(),
+            namespace: "nimodo".to_string(),
+            name: "expo-tools".to_string(),
+            display_name: "nimodo Expo & Expo Router Tools (Built-in Core)".to_string(),
+            description: "Built-in React Native & Expo commands (Start, Clear Cache, Android, iOS, Web, Expo Doctor) plus Expo Router route map jumping inside Command Palette.".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            download_url: None,
+            bun_package: None,
+            linter_tag: None,
+            category: "Built-in Core".to_string(),
+        },
+        MarketplaceExtension {
+            id: "bradlc.vscode-tailwindcss".to_string(),
+            namespace: "bradlc".to_string(),
+            name: "vscode-tailwindcss".to_string(),
+            display_name: "Tailwind CSS / NativeWind LSP (via Bun)".to_string(),
+            description: "Installs `@tailwindcss/language-server` via Bun for live `className` autocomplete and hover docs in React Native (NativeWind), Expo, Next.js & CSS.".to_string(),
+            version: "latest".to_string(),
+            download_url: None,
+            bun_package: Some("@tailwindcss/language-server".to_string()),
+            linter_tag: Some("tailwind-lsp".to_string()),
+            category: "LSP (Bun)".to_string(),
+        },
+        MarketplaceExtension {
+            id: "dbaeumer.vscode-eslint".to_string(),
+            namespace: "dbaeumer".to_string(),
+            name: "vscode-eslint".to_string(),
+            display_name: "ESLint — Expo / React Hooks (via Bun)".to_string(),
+            description: "Installs `eslint` via Bun and runs `eslint-config-expo` / `react-hooks` diagnostics alongside `tsc` in Error Lens & PROBLEMS.".to_string(),
+            version: "latest".to_string(),
+            download_url: None,
+            bun_package: Some("eslint".to_string()),
+            linter_tag: Some("eslint".to_string()),
+            category: "Linter (Bun)".to_string(),
+        },
+        MarketplaceExtension {
+            id: "esbenp.prettier-vscode".to_string(),
+            namespace: "esbenp".to_string(),
+            name: "prettier-vscode".to_string(),
+            display_name: "Prettier Formatter (via Bun)".to_string(),
+            description: "Installs `prettier` via Bun for `Format Document` (Alt+Shift+F) and optional `Format on Save` across TS, TSX, JS, JSON & CSS.".to_string(),
+            version: "latest".to_string(),
+            download_url: None,
+            bun_package: Some("prettier".to_string()),
+            linter_tag: Some("prettier".to_string()),
+            category: "Formatter (Bun)".to_string(),
         },
         MarketplaceExtension {
             id: "PKief.material-icon-theme".to_string(),

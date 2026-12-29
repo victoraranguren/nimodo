@@ -25,11 +25,15 @@ use crate::features::command_palette::{
     BrowserSelection, CommandPaletteState, IconThemeChoice, OverlayKind, ThemePickerChoice,
 };
 use crate::features::diagnostics::DiagnosticsState;
+use crate::features::diagnostics::runners::format_document_content;
 use crate::features::diagnostics::view::render_problems_panel;
 use crate::features::editor::view::render_editor;
 use crate::features::editor::{EditorState, WelcomeAction};
 use crate::features::explorer::view::{ACTIVITY_BAR_WIDTH, render_activity_bar, render_explorer};
 use crate::features::explorer::{ActivityIcon, ExplorerPromptKind, ExplorerState};
+use crate::features::expo::{
+    detect_expo_runner, is_expo_project, run_expo_doctor, scan_expo_routes,
+};
 use crate::features::extensions::view::render_extensions_modal;
 use crate::features::extensions::{ExtensionsState, load_vscode_theme_file};
 use crate::features::git::view::render_git_diff_modal;
@@ -44,6 +48,8 @@ use crate::features::quick_open::QuickOpenState;
 use crate::features::quick_open::view::render_quick_open;
 use crate::features::status_bar::view::{StatusBarGeometry, render_status_bar};
 use crate::features::status_bar::{StatusBarState, ToastKind};
+use crate::features::tasks::view::render_tasks_sidebar;
+use crate::features::tasks::{TaskPrompt, TasksState};
 use crate::shared::context_menu::{
     ContextMenuAction, ContextMenuState, EditorWeb3Context, render_context_menu,
 };
@@ -52,9 +58,16 @@ use crate::shared::icons::IconMode;
 use crate::shared::rect_ext::contains_point;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarView {
+    Explorer,
+    Tasks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Editor,
     Explorer,
+    Tasks,
     Terminal,
     Problems,
 }
@@ -64,6 +77,7 @@ impl Focus {
         match self {
             Self::Editor => "EDITOR",
             Self::Explorer => "EXPLORER",
+            Self::Tasks => "TASKS",
             Self::Terminal => "TERMINAL",
             Self::Problems => "PROBLEMS",
         }
@@ -90,6 +104,8 @@ pub struct App {
     applied_zoom_level: i8,
     pub editor: EditorState,
     pub explorer: ExplorerState,
+    pub sidebar_view: SidebarView,
+    pub tasks: TasksState,
     pub quick_open: QuickOpenState,
     pub palette: CommandPaletteState,
     pub extensions: ExtensionsState,
@@ -172,6 +188,12 @@ impl App {
             blockchain.analyze_workspace(&workspace_root);
         }
 
+        let tasks = if cfg!(test) {
+            TasksState::open_in_memory(&workspace_root)
+        } else {
+            TasksState::open(&UserConfig::tasks_db_path(), &workspace_root)
+        };
+
         let mut app = Self {
             workspace_root,
             focus: Focus::Editor,
@@ -185,6 +207,8 @@ impl App {
             applied_zoom_level: zoom_level,
             editor,
             explorer,
+            sidebar_view: SidebarView::Explorer,
+            tasks,
             quick_open: QuickOpenState::new(),
             palette,
             extensions,
@@ -381,10 +405,16 @@ impl App {
                 .split(body_area)
         };
 
+        let explorer_active = self.explorer.visible && self.sidebar_view == SidebarView::Explorer;
+        let tasks_open = self.explorer.visible && self.sidebar_view == SidebarView::Tasks;
+        let pending_tasks = self.tasks.pending_count();
         render_activity_bar(
             frame,
             horizontal[0],
             &mut self.explorer,
+            explorer_active,
+            tasks_open,
+            pending_tasks,
             self.git.modal.open,
             self.git.changed_count(),
             self.bottom_panel == BottomPanelMode::Terminal,
@@ -400,25 +430,39 @@ impl App {
         let modal_open = self.is_modal_open();
 
         let main_col = if horizontal.len() == 3 {
-            let explorer_cursor = render_explorer(
-                frame,
-                horizontal[1],
-                &mut self.explorer,
-                &self.git,
-                &theme,
-                self.focus == Focus::Explorer && !modal_open,
-                self.resizing_sidebar,
-                self.icon_mode,
-                self.active_icon_theme.as_ref(),
-            );
-            if explorer_cursor.is_some() {
-                cursor_target = explorer_cursor;
+            let sidebar_cursor = match self.sidebar_view {
+                SidebarView::Explorer => render_explorer(
+                    frame,
+                    horizontal[1],
+                    &mut self.explorer,
+                    &self.git,
+                    &theme,
+                    self.focus == Focus::Explorer && !modal_open,
+                    self.resizing_sidebar,
+                    self.icon_mode,
+                    self.active_icon_theme.as_ref(),
+                ),
+                SidebarView::Tasks => render_tasks_sidebar(
+                    frame,
+                    horizontal[1],
+                    &mut self.tasks,
+                    &theme,
+                    self.focus == Focus::Tasks && !modal_open,
+                    self.resizing_sidebar,
+                    self.icon_mode,
+                ),
+            };
+            if sidebar_cursor.is_some() {
+                cursor_target = sidebar_cursor;
             }
             horizontal[2]
         } else {
             self.explorer.geometry.sidebar_area = Rect::default();
             self.explorer.geometry.resize_border_rect = Rect::default();
             self.explorer.geometry.list_area = Rect::default();
+            self.tasks.geometry.sidebar_area = Rect::default();
+            self.tasks.geometry.resize_border_rect = Rect::default();
+            self.tasks.geometry.list_area = Rect::default();
             horizontal[1]
         };
 
@@ -1018,6 +1062,20 @@ impl App {
             return;
         }
 
+        // 6b. Focus Tasks sidebar (SQLite local).
+        if self.focus == Focus::Tasks {
+            if self.tasks.prompt.is_some() {
+                self.handle_tasks_prompt_key(key);
+                return;
+            }
+            if let Some(action) = map_global_shortcut(key, self.enhanced_keys) {
+                self.dispatch(action);
+                return;
+            }
+            self.handle_tasks_key(key);
+            return;
+        }
+
         // 7. Editor focus (Media Viewer controls or 100% modeless VS Code shortcuts).
         if let Some(active_path) = self
             .editor
@@ -1365,6 +1423,28 @@ impl App {
                 }
                 _ => {}
             },
+            Some(OverlayKind::ExpoRoutes) => match key.code {
+                KeyCode::Esc => self.palette.close(),
+                KeyCode::Up => self.palette.move_up(),
+                KeyCode::Down => self.palette.move_down(),
+                KeyCode::Enter => {
+                    if let Some(route) = self.palette.selected_expo_route().cloned() {
+                        self.palette.close();
+                        self.open_file(&route.file_path, None);
+                    } else {
+                        self.palette.close();
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.palette.query.pop();
+                    self.palette.refilter_expo_routes();
+                }
+                KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                    self.palette.query.push(c);
+                    self.palette.refilter_expo_routes();
+                }
+                _ => {}
+            },
             Some(OverlayKind::ThemePicker) => match key.code {
                 KeyCode::Esc => self.cancel_theme_picker(),
                 KeyCode::Up => {
@@ -1500,6 +1580,198 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn handle_tasks_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.focus = Focus::Editor,
+            KeyCode::Up | KeyCode::Char('k') => self.tasks.move_up(),
+            KeyCode::Down | KeyCode::Char('j') => self.tasks.move_down(),
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                if let Some(task) = self.tasks.selected_task().cloned() {
+                    match self.tasks.toggle_done(task.id) {
+                        Ok(done) => self.status.notify(
+                            if done {
+                                "Task completed ✓"
+                            } else {
+                                "Task reopened"
+                            },
+                            ToastKind::Success,
+                        ),
+                        Err(e) => self.status.notify(e, ToastKind::Error),
+                    }
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('n') => self.tasks.start_new_task(),
+            KeyCode::Char('e') | KeyCode::F(2) => self.tasks.start_edit_selected(),
+            KeyCode::Char('c') => self.tasks.start_attach_commit(&self.workspace_root),
+            KeyCode::Char('u') => {
+                if let Some(task) = self.tasks.selected_task().cloned()
+                    && task.commit_hash.is_some()
+                {
+                    match self.tasks.detach_commit(task.id) {
+                        Ok(()) => self.status.notify("Commit detached", ToastKind::Info),
+                        Err(e) => self.status.notify(e, ToastKind::Error),
+                    }
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(task) = self.tasks.selected_task().cloned() {
+                    match self.tasks.delete_task(task.id) {
+                        Ok(()) => self.status.notify("Task deleted", ToastKind::Info),
+                        Err(e) => self.status.notify(e, ToastKind::Error),
+                    }
+                }
+            }
+            KeyCode::Char('f') => {
+                self.tasks.cycle_filter();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_tasks_prompt_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => {
+                self.tasks.prompt = None;
+            }
+            KeyCode::Up => {
+                if let Some(TaskPrompt::AttachCommit { selected, .. }) = &mut self.tasks.prompt
+                    && *selected > 0
+                {
+                    *selected -= 1;
+                }
+            }
+            KeyCode::Down => {
+                if let Some(TaskPrompt::AttachCommit {
+                    selected, commits, ..
+                }) = &mut self.tasks.prompt
+                    && *selected + 1 < commits.len()
+                {
+                    *selected += 1;
+                }
+            }
+            KeyCode::Enter => {
+                let Some(prompt) = self.tasks.prompt.take() else {
+                    return;
+                };
+                match prompt {
+                    TaskPrompt::NewTask { input } => match self.tasks.add_task(&input) {
+                        Ok(_) => self.status.notify("Task added ✓", ToastKind::Success),
+                        Err(e) => self.status.notify(e, ToastKind::Warning),
+                    },
+                    TaskPrompt::EditTask { id, input } => {
+                        match self.tasks.rename_task(id, &input) {
+                            Ok(()) => self.status.notify("Task updated ✓", ToastKind::Success),
+                            Err(e) => self.status.notify(e, ToastKind::Warning),
+                        }
+                    }
+                    TaskPrompt::AttachCommit {
+                        task_id,
+                        commits,
+                        selected,
+                        manual_input,
+                    } => {
+                        let manual = manual_input.trim();
+                        let res = if !manual.is_empty() {
+                            self.tasks.attach_commit(task_id, manual, "")
+                        } else if let Some((hash, subj)) = commits.get(selected) {
+                            self.tasks.attach_commit(task_id, hash, subj)
+                        } else {
+                            Ok(())
+                        };
+                        match res {
+                            Ok(()) => self.status.notify("Commit updated ✓", ToastKind::Success),
+                            Err(e) => self.status.notify(e, ToastKind::Error),
+                        }
+                    }
+                }
+            }
+            KeyCode::Backspace => match &mut self.tasks.prompt {
+                Some(TaskPrompt::NewTask { input } | TaskPrompt::EditTask { input, .. }) => {
+                    input.pop();
+                }
+                Some(TaskPrompt::AttachCommit { manual_input, .. }) => {
+                    manual_input.pop();
+                }
+                None => {}
+            },
+            KeyCode::Char(c) if !ctrl && !alt => match &mut self.tasks.prompt {
+                Some(TaskPrompt::NewTask { input } | TaskPrompt::EditTask { input, .. }) => {
+                    input.push(c);
+                }
+                Some(TaskPrompt::AttachCommit { manual_input, .. }) => {
+                    manual_input.push(c);
+                }
+                None => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn format_active_document(&mut self, notify_unchanged: bool) {
+        let Some((path, original)) = self.editor.active_doc().and_then(|d| {
+            if d.media_preview || d.is_binary_media {
+                return None;
+            }
+            Some((d.path.clone()?, d.rope.to_string()))
+        }) else {
+            return;
+        };
+        let Some((formatter, formatted)) = format_document_content(
+            &self.workspace_root,
+            &path,
+            &original,
+            &self.config.installed_linters,
+        ) else {
+            if notify_unchanged {
+                self.status.notify(
+                    "No formatter available (install Prettier/Biome via Ctrl+Shift+X or rustfmt)",
+                    ToastKind::Info,
+                );
+            }
+            return;
+        };
+        if formatted == original {
+            if notify_unchanged {
+                self.status
+                    .notify(format!("Already formatted ({formatter})"), ToastKind::Info);
+            }
+            return;
+        }
+        if let Some(doc) = self.editor.active_doc_mut() {
+            let line = doc.cursor.line;
+            let col = doc.cursor.col;
+            doc.replace_all_text(&formatted);
+            let max_line = doc.line_count().saturating_sub(1);
+            doc.cursor.line = line.min(max_line);
+            doc.cursor.col = col.min(doc.line_len(doc.cursor.line));
+            self.lsp.notify_change(doc);
+        }
+        self.status
+            .notify(format!("Formatted with {formatter} ✓"), ToastKind::Success);
+    }
+
+    fn run_command_in_terminal(&mut self, cmd: &str) {
+        self.bottom_panel = BottomPanelMode::Terminal;
+        self.terminal.visible = true;
+        if !self.terminal.is_running()
+            && let Err(e) =
+                self.terminal
+                    .ensure_started(&self.workspace_root, self.terminal.height, 80)
+        {
+            self.terminal.spawn_error = Some(e.to_string());
+            self.status.notify(e.to_string(), ToastKind::Error);
+            return;
+        }
+        self.focus = Focus::Terminal;
+        self.terminal.paste_text(cmd);
+        self.terminal
+            .send_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        self.status
+            .notify(format!("Running: {cmd}"), ToastKind::Info);
     }
 
     fn handle_explorer_key(&mut self, key: KeyEvent) {
@@ -1864,9 +2136,10 @@ impl App {
                     return;
                 }
 
-                // 0f. Dragging right border of Explorer sidebar resizes its width smoothly!
+                // 0f. Dragging right border of Explorer / Tasks sidebar resizes its width smoothly!
                 if self.explorer.visible
-                    && contains_point(self.explorer.geometry.resize_border_rect, col, row)
+                    && (contains_point(self.explorer.geometry.resize_border_rect, col, row)
+                        || contains_point(self.tasks.geometry.resize_border_rect, col, row))
                 {
                     self.resizing_sidebar = true;
                     return;
@@ -1876,7 +2149,17 @@ impl App {
                 for &(rect, icon) in &self.explorer.geometry.activity_hits.clone() {
                     if contains_point(rect, col, row) {
                         match icon {
-                            ActivityIcon::Explorer => self.dispatch(Action::ToggleSidebar),
+                            ActivityIcon::Explorer => {
+                                if self.explorer.visible && self.sidebar_view == SidebarView::Tasks
+                                {
+                                    self.sidebar_view = SidebarView::Explorer;
+                                    self.focus = Focus::Explorer;
+                                } else {
+                                    self.sidebar_view = SidebarView::Explorer;
+                                    self.dispatch(Action::ToggleSidebar);
+                                }
+                            }
+                            ActivityIcon::Tasks => self.dispatch(Action::ToggleTasks),
                             ActivityIcon::Search => self.dispatch(Action::OpenGlobalSearch),
                             ActivityIcon::Git => self.dispatch(Action::OpenGitDiff),
                             ActivityIcon::Extensions => self.dispatch(Action::OpenExtensions),
@@ -1894,8 +2177,108 @@ impl App {
                     }
                 }
 
-                // 2. Sidebar Explorer toolbar buttons & file tree list.
-                if self.explorer.visible {
+                // 2. Sidebar Explorer / Tasks toolbar buttons & list.
+                if self.explorer.visible && self.sidebar_view == SidebarView::Tasks {
+                    if contains_point(self.tasks.geometry.new_btn_rect, col, row) {
+                        self.focus = Focus::Tasks;
+                        self.tasks.start_new_task();
+                        return;
+                    }
+                    if contains_point(self.tasks.geometry.filter_btn_rect, col, row) {
+                        self.focus = Focus::Tasks;
+                        self.tasks.cycle_filter();
+                        return;
+                    }
+                    if contains_point(self.tasks.geometry.commit_btn_rect, col, row) {
+                        self.focus = Focus::Tasks;
+                        self.tasks.start_attach_commit(&self.workspace_root);
+                        return;
+                    }
+                    if contains_point(self.tasks.geometry.delete_btn_rect, col, row) {
+                        self.focus = Focus::Tasks;
+                        if let Some(task) = self.tasks.selected_task().cloned() {
+                            match self.tasks.delete_task(task.id) {
+                                Ok(()) => self.status.notify("Task deleted", ToastKind::Info),
+                                Err(e) => self.status.notify(e, ToastKind::Error),
+                            }
+                        }
+                        return;
+                    }
+                    for &(hit_rect, idx) in &self.tasks.geometry.commit_picker_hits.clone() {
+                        if contains_point(hit_rect, col, row) {
+                            if let Some(TaskPrompt::AttachCommit {
+                                task_id, commits, ..
+                            }) = self.tasks.prompt.take()
+                                && let Some((hash, subj)) = commits.get(idx)
+                            {
+                                match self.tasks.attach_commit(task_id, hash, subj) {
+                                    Ok(()) => self.status.notify(
+                                        if hash.is_empty() {
+                                            "Commit detached".to_string()
+                                        } else {
+                                            format!("Attached commit {hash} ✓")
+                                        },
+                                        ToastKind::Success,
+                                    ),
+                                    Err(e) => self.status.notify(e, ToastKind::Error),
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    for hit in self.tasks.geometry.row_hits.clone() {
+                        if contains_point(hit.check_rect, col, row) {
+                            self.focus = Focus::Tasks;
+                            self.tasks.select_by_id(hit.task_id);
+                            if let Ok(done) = self.tasks.toggle_done(hit.task_id) {
+                                self.status.notify(
+                                    if done {
+                                        "Task completed ✓"
+                                    } else {
+                                        "Task reopened"
+                                    },
+                                    ToastKind::Success,
+                                );
+                            }
+                            return;
+                        }
+                        if contains_point(hit.delete_rect, col, row) {
+                            self.focus = Focus::Tasks;
+                            if let Ok(()) = self.tasks.delete_task(hit.task_id) {
+                                self.status.notify("Task deleted", ToastKind::Info);
+                            }
+                            return;
+                        }
+                        if contains_point(hit.commit_rect, col, row) {
+                            self.focus = Focus::Tasks;
+                            self.tasks.select_by_id(hit.task_id);
+                            self.tasks.start_attach_commit(&self.workspace_root);
+                            return;
+                        }
+                        if contains_point(hit.row_rect, col, row) {
+                            self.focus = Focus::Tasks;
+                            let clicks = self.record_click(col, row);
+                            self.tasks.select_by_id(hit.task_id);
+                            if clicks >= 2
+                                && let Ok(done) = self.tasks.toggle_done(hit.task_id)
+                            {
+                                self.status.notify(
+                                    if done {
+                                        "Task completed ✓"
+                                    } else {
+                                        "Task reopened"
+                                    },
+                                    ToastKind::Success,
+                                );
+                            }
+                            return;
+                        }
+                    }
+                    if contains_point(self.tasks.geometry.sidebar_area, col, row) {
+                        self.focus = Focus::Tasks;
+                        return;
+                    }
+                } else if self.explorer.visible {
                     if contains_point(self.explorer.geometry.open_folder_btn_rect, col, row) {
                         self.dispatch(Action::OpenFolderDialog);
                         return;
@@ -2261,6 +2644,11 @@ impl App {
             }
             MouseEventKind::ScrollUp => {
                 if self.explorer.visible
+                    && self.sidebar_view == SidebarView::Tasks
+                    && contains_point(self.tasks.geometry.sidebar_area, col, row)
+                {
+                    self.tasks.move_up();
+                } else if self.explorer.visible
                     && contains_point(self.explorer.geometry.sidebar_area, col, row)
                 {
                     for _ in 0..3 {
@@ -2293,6 +2681,11 @@ impl App {
             }
             MouseEventKind::ScrollDown => {
                 if self.explorer.visible
+                    && self.sidebar_view == SidebarView::Tasks
+                    && contains_point(self.tasks.geometry.sidebar_area, col, row)
+                {
+                    self.tasks.move_down();
+                } else if self.explorer.visible
                     && contains_point(self.explorer.geometry.sidebar_area, col, row)
                 {
                     for _ in 0..3 {
@@ -2649,6 +3042,7 @@ impl App {
         self.explorer.set_width(width);
         self.explorer.visible = true;
         self.git = GitState::refresh(&canonical);
+        self.tasks.set_workspace(&canonical);
         self.lsp = LspManager::new();
         self.diagnostics = DiagnosticsState::new();
         if self.blockchain.is_web3() {
@@ -2872,9 +3266,91 @@ impl App {
                 }
             }
             Action::ToggleSidebar => {
-                self.explorer.visible = !self.explorer.visible;
-                if !self.explorer.visible && self.focus == Focus::Explorer {
-                    self.focus = Focus::Editor;
+                if self.explorer.visible && self.sidebar_view == SidebarView::Tasks {
+                    self.sidebar_view = SidebarView::Explorer;
+                    self.focus = Focus::Explorer;
+                } else {
+                    self.sidebar_view = SidebarView::Explorer;
+                    self.explorer.visible = !self.explorer.visible;
+                    if !self.explorer.visible && self.focus == Focus::Explorer {
+                        self.focus = Focus::Editor;
+                    }
+                }
+            }
+            Action::ToggleTasks => {
+                if self.explorer.visible && self.sidebar_view == SidebarView::Tasks {
+                    self.explorer.visible = false;
+                    if self.focus == Focus::Tasks {
+                        self.focus = Focus::Editor;
+                    }
+                } else {
+                    self.sidebar_view = SidebarView::Tasks;
+                    self.explorer.visible = true;
+                    self.focus = Focus::Tasks;
+                }
+            }
+            Action::FormatDocument => {
+                self.format_active_document(true);
+            }
+            Action::ToggleFormatOnSave => {
+                self.config.format_on_save = !self.config.format_on_save;
+                self.config.save();
+                self.status.notify(
+                    if self.config.format_on_save {
+                        "Format on Save: ON ✓"
+                    } else {
+                        "Format on Save: OFF"
+                    },
+                    ToastKind::Info,
+                );
+            }
+            Action::ExpoStart => {
+                let runner = detect_expo_runner(&self.workspace_root);
+                self.run_command_in_terminal(&format!("{runner} expo start"));
+            }
+            Action::ExpoStartClear => {
+                let runner = detect_expo_runner(&self.workspace_root);
+                self.run_command_in_terminal(&format!("{runner} expo start -c"));
+            }
+            Action::ExpoRunAndroid => {
+                let runner = detect_expo_runner(&self.workspace_root);
+                self.run_command_in_terminal(&format!("{runner} expo start --android"));
+            }
+            Action::ExpoRunIos => {
+                let runner = detect_expo_runner(&self.workspace_root);
+                self.run_command_in_terminal(&format!("{runner} expo start --ios"));
+            }
+            Action::ExpoStartWeb => {
+                let runner = detect_expo_runner(&self.workspace_root);
+                self.run_command_in_terminal(&format!("{runner} expo start --web"));
+            }
+            Action::ExpoDoctor => {
+                let diags = run_expo_doctor(&self.workspace_root);
+                if diags.is_empty() {
+                    self.status
+                        .notify("expo-doctor: All checks passed ✓", ToastKind::Success);
+                } else {
+                    let count = diags.len();
+                    self.diagnostics.items.retain(|d| d.source != "expo-doctor");
+                    self.diagnostics.items.extend(diags);
+                    self.bottom_panel = BottomPanelMode::Problems;
+                    self.terminal.visible = false;
+                    self.focus = Focus::Problems;
+                    self.status.notify(
+                        format!("expo-doctor found {count} issue(s)"),
+                        ToastKind::Warning,
+                    );
+                }
+            }
+            Action::ExpoRouteMap => {
+                let routes = scan_expo_routes(&self.workspace_root);
+                if routes.is_empty() && !is_expo_project(&self.workspace_root) {
+                    self.status.notify(
+                        "No Expo Router project detected (expected package.json with expo + src/app/ or app/)",
+                        ToastKind::Info,
+                    );
+                } else {
+                    self.palette.open_expo_routes(routes);
                 }
             }
             Action::WidenSidebar => {
@@ -3122,43 +3598,48 @@ impl App {
                 self.focus = Focus::Editor;
                 self.status.notify("New untitled file", ToastKind::Info);
             }
-            Action::Save => match self.editor.save_active(&self.workspace_root) {
-                Ok(saved_path) => {
-                    let display = saved_path
-                        .strip_prefix(&self.workspace_root)
-                        .unwrap_or(&saved_path)
-                        .to_string_lossy()
-                        .into_owned();
-                    self.git.refresh_workspace(&self.workspace_root);
-                    self.refresh_active_doc_git_diffs();
-                    if self.config.git_blame {
-                        self.git.request_blame(&saved_path, true);
-                    }
-                    self.explorer.refresh();
-                    if detect_media_kind(&saved_path) == Some(MediaKind::Svg) {
-                        self.media.reload(&saved_path);
-                    }
-                    if let Some(doc) = self.editor.active_doc_mut() {
-                        self.lsp.notify_save(doc);
-                    }
-                    if self.config.lint_on_save {
-                        if self.blockchain.is_web3() {
-                            self.blockchain.analyze_workspace(&self.workspace_root);
+            Action::Save => {
+                if self.config.format_on_save {
+                    self.format_active_document(false);
+                }
+                match self.editor.save_active(&self.workspace_root) {
+                    Ok(saved_path) => {
+                        let display = saved_path
+                            .strip_prefix(&self.workspace_root)
+                            .unwrap_or(&saved_path)
+                            .to_string_lossy()
+                            .into_owned();
+                        self.git.refresh_workspace(&self.workspace_root);
+                        self.refresh_active_doc_git_diffs();
+                        if self.config.git_blame {
+                            self.git.request_blame(&saved_path, true);
                         }
-                        self.diagnostics.trigger_lint(
-                            &self.workspace_root,
-                            &saved_path,
-                            &self.config.installed_linters,
-                            self.blockchain.is_web3(),
-                        );
+                        self.explorer.refresh();
+                        if detect_media_kind(&saved_path) == Some(MediaKind::Svg) {
+                            self.media.reload(&saved_path);
+                        }
+                        if let Some(doc) = self.editor.active_doc_mut() {
+                            self.lsp.notify_save(doc);
+                        }
+                        if self.config.lint_on_save {
+                            if self.blockchain.is_web3() {
+                                self.blockchain.analyze_workspace(&self.workspace_root);
+                            }
+                            self.diagnostics.trigger_lint(
+                                &self.workspace_root,
+                                &saved_path,
+                                &self.config.installed_linters,
+                                self.blockchain.is_web3(),
+                            );
+                        }
+                        self.status
+                            .notify(format!("Saved {display}"), ToastKind::Success);
                     }
-                    self.status
-                        .notify(format!("Saved {display}"), ToastKind::Success);
+                    Err(e) => {
+                        self.status.notify(e.to_string(), ToastKind::Error);
+                    }
                 }
-                Err(e) => {
-                    self.status.notify(e.to_string(), ToastKind::Error);
-                }
-            },
+            }
             Action::SaveAll => {
                 let results = self.editor.save_all();
                 let saved = results.iter().filter(|r| r.is_ok()).count();
@@ -4305,6 +4786,120 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         }));
         assert!(app.editor.docs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tasks_sidebar_adds_checks_strikes_attaches_commit_and_renders() {
+        let root =
+            std::env::temp_dir().join(format!("nimodo_tasks_ui_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+
+        let mut app = App::new(
+            root,
+            None,
+            Some(ThemeId::TokyoNight),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.dispatch(Action::ToggleTasks);
+        assert_eq!(app.sidebar_view, SidebarView::Tasks);
+        assert_eq!(app.focus, Focus::Tasks);
+
+        // Add task via keyboard (`a` -> type -> Enter).
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        )));
+        for ch in "Build Expo tabs".chars() {
+            app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(app.tasks.total_count, 1);
+        assert_eq!(app.tasks.pending_count(), 1);
+
+        // Mark done via Space -> done == true & strikethrough rendered.
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char(' '),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(app.tasks.done_count, 1);
+        let id = app.tasks.items[0].id;
+        app.tasks
+            .attach_commit(id, "c389b62", "fix(editor): align tab close hitboxes")
+            .expect("attach commit");
+
+        let backend = TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("render tasks");
+        let buf = terminal.backend().buffer();
+        let has_crossed_out = (0..30).any(|y| {
+            (0..40).any(|x| {
+                buf[(x, y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::CROSSED_OUT)
+            })
+        });
+        assert!(has_crossed_out, "completed task should render crossed out");
+
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("nimodo_tasks_ui_test_{}", std::process::id())),
+        );
+    }
+
+    #[test]
+    fn expo_route_map_opens_and_jumps_to_route_file() {
+        let dir = std::env::temp_dir().join(format!("nimodo_expo_ui_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/app")).expect("mkdir src/app");
+        let index_file = dir.join("src/app/index.tsx");
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"dependencies":{"expo":"~53.0.0","expo-router":"~5.0.0"}}"#,
+        )
+        .expect("write pkg");
+        std::fs::write(
+            &index_file,
+            "export default function Home() { return null; }",
+        )
+        .expect("write index");
+
+        let mut app = App::new(
+            dir.clone(),
+            None,
+            Some(ThemeId::TokyoNight),
+            Some(IconMode::Unicode),
+            Some(false),
+        );
+        app.config.lint_on_save = false;
+        app.config.git_blame = false;
+        app.dispatch(Action::ExpoRouteMap);
+        assert_eq!(app.palette.open, Some(OverlayKind::ExpoRoutes));
+        assert_eq!(app.palette.filtered_expo_routes.len(), 1);
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("backend");
+        terminal
+            .draw(|f| app.render(f))
+            .expect("render expo routes");
+
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(app.palette.open, None);
+        assert_eq!(
+            app.editor.active_doc().and_then(|d| d.path.as_deref()),
+            Some(index_file.canonicalize().unwrap_or(index_file).as_path())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

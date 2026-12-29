@@ -1,0 +1,565 @@
+pub mod view;
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ratatui::layout::Rect;
+use rusqlite::{Connection, params};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskItem {
+    pub id: i64,
+    pub title: String,
+    pub done: bool,
+    pub commit_hash: Option<String>,
+    pub commit_subject: Option<String>,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskFilter {
+    #[default]
+    All,
+    Pending,
+    Done,
+}
+
+impl TaskFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Pending,
+            Self::Pending => Self::Done,
+            Self::Done => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Pending => "Todo",
+            Self::Done => "Done",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum TaskPrompt {
+    NewTask {
+        input: String,
+    },
+    EditTask {
+        id: i64,
+        input: String,
+    },
+    AttachCommit {
+        task_id: i64,
+        commits: Vec<(String, String)>,
+        selected: usize,
+        manual_input: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskRowHit {
+    pub task_id: i64,
+    pub row_rect: Rect,
+    pub check_rect: Rect,
+    pub commit_rect: Rect,
+    pub delete_rect: Rect,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TasksGeometry {
+    pub sidebar_area: Rect,
+    pub resize_border_rect: Rect,
+    pub new_btn_rect: Rect,
+    pub filter_btn_rect: Rect,
+    pub commit_btn_rect: Rect,
+    pub delete_btn_rect: Rect,
+    pub list_area: Rect,
+    pub row_hits: Vec<TaskRowHit>,
+    pub commit_picker_hits: Vec<(Rect, usize)>,
+}
+
+pub struct TasksState {
+    conn: Option<Connection>,
+    workspace: String,
+    pub items: Vec<TaskItem>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub filter: TaskFilter,
+    pub prompt: Option<TaskPrompt>,
+    pub done_count: usize,
+    pub total_count: usize,
+    pub geometry: TasksGeometry,
+    pub last_error: Option<String>,
+}
+
+impl TasksState {
+    pub fn open(db_path: &Path, workspace_root: &Path) -> Self {
+        let workspace = workspace_key(workspace_root);
+        let conn = db_path
+            .parent()
+            .map(fs::create_dir_all)
+            .transpose()
+            .ok()
+            .and_then(|_| Connection::open(db_path).ok());
+
+        let mut last_error = None;
+        let conn = match conn {
+            Some(c) => match init_schema(&c) {
+                Ok(()) => Some(c),
+                Err(err) => {
+                    last_error = Some(err.to_string());
+                    None
+                }
+            },
+            None => {
+                last_error = Some(format!("failed to open SQLite DB {}", db_path.display()));
+                None
+            }
+        };
+
+        let mut state = Self {
+            conn,
+            workspace,
+            items: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            filter: TaskFilter::All,
+            prompt: None,
+            done_count: 0,
+            total_count: 0,
+            geometry: TasksGeometry::default(),
+            last_error,
+        };
+        state.reload();
+        state
+    }
+
+    pub fn open_in_memory(workspace_root: &Path) -> Self {
+        let conn = Connection::open_in_memory().ok();
+        let mut last_error = None;
+        let conn = match conn {
+            Some(c) => match init_schema(&c) {
+                Ok(()) => Some(c),
+                Err(err) => {
+                    last_error = Some(err.to_string());
+                    None
+                }
+            },
+            None => {
+                last_error = Some("failed to open in-memory SQLite DB".to_string());
+                None
+            }
+        };
+        let mut state = Self {
+            conn,
+            workspace: workspace_key(workspace_root),
+            items: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            filter: TaskFilter::All,
+            prompt: None,
+            done_count: 0,
+            total_count: 0,
+            geometry: TasksGeometry::default(),
+            last_error,
+        };
+        state.reload();
+        state
+    }
+
+    pub fn set_workspace(&mut self, workspace_root: &Path) {
+        self.workspace = workspace_key(workspace_root);
+        self.selected = 0;
+        self.scroll = 0;
+        self.prompt = None;
+        self.reload();
+    }
+
+    pub fn reload(&mut self) {
+        let Some(conn) = &self.conn else {
+            self.items.clear();
+            self.done_count = 0;
+            self.total_count = 0;
+            return;
+        };
+
+        let counts: Result<(i64, i64), _> = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(done), 0) FROM tasks WHERE workspace = ?1",
+            params![&self.workspace],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        );
+        if let Ok((total, done)) = counts {
+            self.total_count = total.max(0) as usize;
+            self.done_count = done.max(0) as usize;
+        }
+
+        let sql = match self.filter {
+            TaskFilter::All => {
+                "SELECT id, title, done, commit_hash, commit_subject, created_at, completed_at
+                 FROM tasks WHERE workspace = ?1
+                 ORDER BY done ASC, id DESC"
+            }
+            TaskFilter::Pending => {
+                "SELECT id, title, done, commit_hash, commit_subject, created_at, completed_at
+                 FROM tasks WHERE workspace = ?1 AND done = 0
+                 ORDER BY id DESC"
+            }
+            TaskFilter::Done => {
+                "SELECT id, title, done, commit_hash, commit_subject, created_at, completed_at
+                 FROM tasks WHERE workspace = ?1 AND done = 1
+                 ORDER BY completed_at DESC, id DESC"
+            }
+        };
+
+        let mut loaded = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(rows) = stmt.query_map(params![&self.workspace], |row| {
+                let done_int: i64 = row.get(2)?;
+                Ok(TaskItem {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    done: done_int != 0,
+                    commit_hash: row.get(3)?,
+                    commit_subject: row.get(4)?,
+                    created_at: row.get(5)?,
+                    completed_at: row.get(6)?,
+                })
+            })
+        {
+            for item in rows.flatten() {
+                loaded.push(item);
+            }
+        }
+
+        self.items = loaded;
+        if self.selected >= self.items.len() {
+            self.selected = self.items.len().saturating_sub(1);
+        }
+    }
+
+    pub fn add_task(&mut self, title: &str) -> Result<i64, String> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err("Task title cannot be empty".to_string());
+        }
+        let conn = self
+            .conn
+            .as_ref()
+            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+        let now = now_unix();
+        conn.execute(
+            "INSERT INTO tasks (workspace, title, done, created_at) VALUES (?1, ?2, 0, ?3)",
+            params![&self.workspace, trimmed, now],
+        )
+        .map_err(|e| format!("failed to insert task: {e}"))?;
+        let id = conn.last_insert_rowid();
+        self.reload();
+        if let Some(pos) = self.items.iter().position(|t| t.id == id) {
+            self.selected = pos;
+        }
+        Ok(id)
+    }
+
+    pub fn rename_task(&mut self, id: i64, title: &str) -> Result<(), String> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err("Task title cannot be empty".to_string());
+        }
+        let conn = self
+            .conn
+            .as_ref()
+            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+        conn.execute(
+            "UPDATE tasks SET title = ?1 WHERE id = ?2 AND workspace = ?3",
+            params![trimmed, id, &self.workspace],
+        )
+        .map_err(|e| format!("failed to update task: {e}"))?;
+        self.reload();
+        Ok(())
+    }
+
+    pub fn toggle_done(&mut self, id: i64) -> Result<bool, String> {
+        let conn = self
+            .conn
+            .as_ref()
+            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+        let current: i64 = conn
+            .query_row(
+                "SELECT done FROM tasks WHERE id = ?1 AND workspace = ?2",
+                params![id, &self.workspace],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("task not found: {e}"))?;
+        let next_done = current == 0;
+        let completed_at = if next_done { Some(now_unix()) } else { None };
+        conn.execute(
+            "UPDATE tasks SET done = ?1, completed_at = ?2 WHERE id = ?3 AND workspace = ?4",
+            params![i64::from(next_done), completed_at, id, &self.workspace],
+        )
+        .map_err(|e| format!("failed to toggle task: {e}"))?;
+        self.reload();
+        Ok(next_done)
+    }
+
+    pub fn attach_commit(&mut self, id: i64, hash: &str, subject: &str) -> Result<(), String> {
+        let clean_hash = hash.trim();
+        if clean_hash.is_empty() {
+            return self.detach_commit(id);
+        }
+        let clean_subject = subject.trim();
+        let subj_opt = if clean_subject.is_empty() {
+            None
+        } else {
+            Some(clean_subject)
+        };
+        let conn = self
+            .conn
+            .as_ref()
+            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+        conn.execute(
+            "UPDATE tasks SET commit_hash = ?1, commit_subject = ?2 WHERE id = ?3 AND workspace = ?4",
+            params![clean_hash, subj_opt, id, &self.workspace],
+        )
+        .map_err(|e| format!("failed to attach commit: {e}"))?;
+        self.reload();
+        Ok(())
+    }
+
+    pub fn detach_commit(&mut self, id: i64) -> Result<(), String> {
+        let conn = self
+            .conn
+            .as_ref()
+            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+        conn.execute(
+            "UPDATE tasks SET commit_hash = NULL, commit_subject = NULL WHERE id = ?1 AND workspace = ?2",
+            params![id, &self.workspace],
+        )
+        .map_err(|e| format!("failed to detach commit: {e}"))?;
+        self.reload();
+        Ok(())
+    }
+
+    pub fn delete_task(&mut self, id: i64) -> Result<(), String> {
+        let conn = self
+            .conn
+            .as_ref()
+            .ok_or_else(|| "SQLite task store unavailable".to_string())?;
+        conn.execute(
+            "DELETE FROM tasks WHERE id = ?1 AND workspace = ?2",
+            params![id, &self.workspace],
+        )
+        .map_err(|e| format!("failed to delete task: {e}"))?;
+        self.reload();
+        Ok(())
+    }
+
+    pub fn selected_task(&self) -> Option<&TaskItem> {
+        self.items.get(self.selected)
+    }
+
+    pub fn select_by_id(&mut self, id: i64) {
+        if let Some(pos) = self.items.iter().position(|t| t.id == id) {
+            self.selected = pos;
+        }
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.total_count.saturating_sub(self.done_count)
+    }
+
+    pub fn move_up(&mut self) {
+        if self.selected > 0 {
+            self.selected -= 1;
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        if self.selected + 1 < self.items.len() {
+            self.selected += 1;
+        }
+    }
+
+    pub fn cycle_filter(&mut self) {
+        self.filter = self.filter.next();
+        self.selected = 0;
+        self.scroll = 0;
+        self.reload();
+    }
+
+    pub fn start_new_task(&mut self) {
+        self.prompt = Some(TaskPrompt::NewTask {
+            input: String::new(),
+        });
+    }
+
+    pub fn start_edit_selected(&mut self) {
+        if let Some(task) = self.selected_task() {
+            self.prompt = Some(TaskPrompt::EditTask {
+                id: task.id,
+                input: task.title.clone(),
+            });
+        }
+    }
+
+    pub fn start_attach_commit(&mut self, workspace_root: &Path) {
+        let Some(task) = self.selected_task().cloned() else {
+            return;
+        };
+        let mut commits = load_recent_commits(workspace_root, 25);
+        if task.commit_hash.is_some() {
+            commits.insert(0, (String::new(), "(Detach attached commit)".to_string()));
+        }
+        self.prompt = Some(TaskPrompt::AttachCommit {
+            task_id: task.id,
+            commits,
+            selected: 0,
+            manual_input: String::new(),
+        });
+    }
+
+    pub fn ensure_selected_visible(&mut self, visible_rows: usize) {
+        if self.items.is_empty() || visible_rows == 0 {
+            self.scroll = 0;
+            return;
+        }
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        }
+        let max_items = (visible_rows / 2).max(1);
+        if self.selected >= self.scroll + max_items {
+            self.scroll = self.selected + 1 - max_items;
+        }
+    }
+}
+
+fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace TEXT NOT NULL,
+            title TEXT NOT NULL,
+            done INTEGER NOT NULL DEFAULT 0,
+            commit_hash TEXT,
+            commit_subject TEXT,
+            created_at INTEGER NOT NULL,
+            completed_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks(workspace, done, id);",
+    )
+}
+
+fn workspace_key(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn load_recent_commits(workspace_root: &Path, limit: usize) -> Vec<(String, String)> {
+    let limit_arg = format!("-n{limit}");
+    let Ok(output) = Command::new("git")
+        .args(["log", &limit_arg, "--format=%h%x1f%s"])
+        .current_dir(workspace_root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (hash, subject) = line.split_once('\x1f')?;
+            let h = hash.trim();
+            if h.is_empty() {
+                None
+            } else {
+                Some((h.to_string(), subject.trim().to_string()))
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_tasks_persist_across_reopen_and_isolate_workspaces() {
+        let dir = std::env::temp_dir().join(format!("nimodo_tasks_db_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("tasks.db");
+        let ws_a = dir.join("repo_a");
+        let ws_b = dir.join("repo_b");
+        fs::create_dir_all(&ws_a).expect("ws_a");
+        fs::create_dir_all(&ws_b).expect("ws_b");
+
+        let id1;
+        {
+            let mut store = TasksState::open(&db_path, &ws_a);
+            id1 = store.add_task("Implement login screen").expect("add 1");
+            let id2 = store.add_task("Fix header spacing").expect("add 2");
+            assert_eq!(store.total_count, 2);
+            assert_eq!(store.pending_count(), 2);
+
+            store.rename_task(id2, "Fix Expo header").expect("rename");
+            assert!(store.toggle_done(id1).expect("toggle done"));
+            store
+                .attach_commit(id1, "a1b2c3d", "feat(auth): login screen")
+                .expect("attach");
+            assert_eq!(store.done_count, 1);
+            assert_eq!(store.pending_count(), 1);
+        }
+
+        // Reopen from disk and verify persistence + workspace isolation.
+        let mut reopened = TasksState::open(&db_path, &ws_a);
+        assert_eq!(reopened.total_count, 2);
+        assert_eq!(reopened.done_count, 1);
+
+        reopened.filter = TaskFilter::Done;
+        reopened.reload();
+        assert_eq!(reopened.items.len(), 1);
+        assert_eq!(reopened.items[0].title, "Implement login screen");
+        assert!(reopened.items[0].done);
+        assert_eq!(reopened.items[0].commit_hash.as_deref(), Some("a1b2c3d"));
+        assert_eq!(
+            reopened.items[0].commit_subject.as_deref(),
+            Some("feat(auth): login screen")
+        );
+
+        reopened.detach_commit(id1).expect("detach");
+        assert_eq!(reopened.items[0].commit_hash, None);
+
+        reopened.filter = TaskFilter::Pending;
+        reopened.reload();
+        assert_eq!(reopened.items.len(), 1);
+        assert_eq!(reopened.items[0].title, "Fix Expo header");
+
+        reopened.set_workspace(&ws_b);
+        assert_eq!(reopened.total_count, 0);
+        assert!(reopened.items.is_empty());
+
+        reopened.set_workspace(&ws_a);
+        reopened.filter = TaskFilter::All;
+        reopened.reload();
+        reopened.delete_task(id1).expect("delete");
+        assert_eq!(reopened.total_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

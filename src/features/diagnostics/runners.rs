@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -171,6 +172,7 @@ fn run_js_ts_linters(
     let mut diags: Vec<Diagnostic> = Vec::new();
 
     // 1. Biome (super-fast Rust linter/formatter — local, global, or project config).
+    let mut ran_fast_linter = false;
     let has_biome_cfg =
         project_dir.join("biome.json").exists() || project_dir.join("biome.jsonc").exists();
     let want_biome = has_biome_cfg
@@ -178,6 +180,7 @@ fn run_js_ts_linters(
         || installed_linters.iter().any(|l| l.contains("biome"));
 
     if want_biome && let Some(found) = run_biome(&project_dir, active_file) {
+        ran_fast_linter = true;
         labels.push("biome".to_string());
         diags.extend(found);
     }
@@ -186,6 +189,7 @@ fn run_js_ts_linters(
     let want_oxlint =
         binary_exists("oxlint") || installed_linters.iter().any(|l| l.contains("oxlint"));
     if want_oxlint && let Some(found) = run_oxlint(&project_dir, active_file) {
+        ran_fast_linter = true;
         labels.push("oxlint".to_string());
         diags.extend(found);
     }
@@ -198,17 +202,18 @@ fn run_js_ts_linters(
         diags.extend(found);
     }
 
-    // 4. ESLint fallback if project has ESLint config and neither Biome nor Oxlint ran.
+    // 4. ESLint runs alongside `tsc` (Expo / React Hooks rules) when neither Biome nor Oxlint ran.
     let has_eslint_cfg = project_dir.join("eslint.config.mjs").exists()
         || project_dir.join("eslint.config.js").exists()
         || project_dir.join("eslint.config.ts").exists()
         || project_dir.join(".eslintrc.json").exists()
         || project_dir.join(".eslintrc.js").exists();
-    if labels.is_empty()
-        && has_eslint_cfg
+    let want_eslint = has_eslint_cfg || installed_linters.iter().any(|l| l.contains("eslint"));
+    if !ran_fast_linter
+        && want_eslint
         && let Some(found) = run_eslint(&project_dir, active_file)
     {
-        labels.push("eslint (bun)".to_string());
+        labels.push("eslint".to_string());
         diags.extend(found);
     }
 
@@ -683,6 +688,117 @@ fn run_json_linter(active_file: &Path) -> (String, Vec<Diagnostic>) {
         });
     }
     ("json".to_string(), diags)
+}
+
+/// Formats `content` using Biome, Prettier, or `rustfmt` depending on file extension and project tooling.
+pub fn format_document_content(
+    workspace_root: &Path,
+    active_file: &Path,
+    content: &str,
+    installed_linters: &[String],
+) -> Option<(&'static str, String)> {
+    let ext = active_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match ext.as_str() {
+        "rs" => {
+            if !binary_exists("rustfmt") {
+                return None;
+            }
+            let out =
+                run_stdin_formatter("rustfmt", &["--edition", "2024"], workspace_root, content)?;
+            Some(("rustfmt", out))
+        }
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "json" | "jsonc" | "css" => {
+            let project_dir = find_nearest_ancestor(active_file, "package.json")
+                .or_else(|| find_nearest_ancestor(active_file, "tsconfig.json"))
+                .unwrap_or_else(|| workspace_root.to_path_buf());
+            let file_arg = active_file.to_string_lossy();
+
+            let has_biome_cfg =
+                project_dir.join("biome.json").exists() || project_dir.join("biome.jsonc").exists();
+            let want_biome = has_biome_cfg || installed_linters.iter().any(|l| l.contains("biome"));
+            if want_biome {
+                let local_biome = project_dir.join("node_modules/.bin/biome");
+                let bin = if local_biome.exists() {
+                    Some(local_biome.to_string_lossy().into_owned())
+                } else if binary_exists("biome") {
+                    Some("biome".to_string())
+                } else {
+                    None
+                };
+                if let Some(bin_name) = bin
+                    && let Some(out) = run_stdin_formatter(
+                        &bin_name,
+                        &["format", "--stdin-file-path", &file_arg],
+                        &project_dir,
+                        content,
+                    )
+                {
+                    return Some(("biome", out));
+                }
+            }
+
+            let has_prettier_cfg = project_dir.join(".prettierrc").exists()
+                || project_dir.join(".prettierrc.json").exists()
+                || project_dir.join(".prettierrc.js").exists()
+                || project_dir.join("prettier.config.js").exists()
+                || project_dir.join("prettier.config.mjs").exists();
+            let local_prettier = project_dir.join("node_modules/.bin/prettier");
+            let want_prettier = has_prettier_cfg
+                || local_prettier.exists()
+                || installed_linters.iter().any(|l| l.contains("prettier"))
+                || binary_exists("prettier");
+            if want_prettier {
+                let bin = if local_prettier.exists() {
+                    Some(local_prettier.to_string_lossy().into_owned())
+                } else if binary_exists("prettier") {
+                    Some("prettier".to_string())
+                } else {
+                    None
+                };
+                if let Some(bin_name) = bin
+                    && let Some(out) = run_stdin_formatter(
+                        &bin_name,
+                        &["--stdin-filepath", &file_arg],
+                        &project_dir,
+                        content,
+                    )
+                {
+                    return Some(("prettier", out));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn run_stdin_formatter(bin: &str, args: &[&str], cwd: &Path, input: &str) -> Option<String> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let formatted = String::from_utf8(output.stdout).ok()?;
+    if formatted.is_empty() {
+        None
+    } else {
+        Some(formatted)
+    }
 }
 
 fn byte_offset_to_line_col(text: &str, byte_offset: usize) -> (usize, usize) {

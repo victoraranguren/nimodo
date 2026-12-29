@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 
 use crate::core::actions::Action;
 use crate::core::theme::ThemeId;
+use crate::features::expo::ExpoRoute;
 use crate::features::extensions::{InstalledIconThemeEntry, InstalledThemeEntry};
 use crate::shared::fuzzy::{FuzzyMatch, fuzzy_match};
 
@@ -117,6 +118,7 @@ pub enum OverlayKind {
     OpenFile,
     OpenFolder,
     GoToLine,
+    ExpoRoutes,
     ShortcutsHelp,
     QuitConfirm,
 }
@@ -143,6 +145,8 @@ pub struct CommandPaletteState {
     pub browser_entries: Vec<BrowserEntry>,
     pub browser_confirm_btn_rect: Rect,
     pub unsaved_files: Vec<String>,
+    pub expo_routes: Vec<ExpoRoute>,
+    pub filtered_expo_routes: Vec<usize>,
 }
 
 impl Default for CommandPaletteState {
@@ -169,6 +173,46 @@ impl CommandPaletteState {
             cmd("File", "Quick Open File", "Ctrl+P", Action::OpenQuickOpen),
             cmd("File", "New Untitled File", "Ctrl+N", Action::NewFile),
             cmd("File", "Save Current File", "Ctrl+S", Action::Save),
+            cmd(
+                "Tasks",
+                "Toggle Focus Tasks Panel (SQLite)",
+                "Ctrl+Shift+T",
+                Action::ToggleTasks,
+            ),
+            cmd(
+                "Editor",
+                "Format Document (Biome / Prettier / rustfmt)",
+                "Alt+Shift+F",
+                Action::FormatDocument,
+            ),
+            cmd(
+                "Editor",
+                "Toggle Format on Save",
+                "",
+                Action::ToggleFormatOnSave,
+            ),
+            cmd("Expo", "Expo: Start Dev Server", "", Action::ExpoStart),
+            cmd(
+                "Expo",
+                "Expo: Start Dev Server (Clear Cache -c)",
+                "",
+                Action::ExpoStartClear,
+            ),
+            cmd("Expo", "Expo: Run Android", "", Action::ExpoRunAndroid),
+            cmd("Expo", "Expo: Run iOS", "", Action::ExpoRunIos),
+            cmd("Expo", "Expo: Start Web", "", Action::ExpoStartWeb),
+            cmd(
+                "Expo",
+                "Expo: Doctor (Check Project Health)",
+                "",
+                Action::ExpoDoctor,
+            ),
+            cmd(
+                "Expo",
+                "Expo: Route Map (Expo Router)",
+                "",
+                Action::ExpoRouteMap,
+            ),
             cmd(
                 "File",
                 "Save All Open Files",
@@ -489,6 +533,8 @@ impl CommandPaletteState {
             browser_entries: Vec::new(),
             browser_confirm_btn_rect: Rect::default(),
             unsaved_files: Vec::new(),
+            expo_routes: Vec::new(),
+            filtered_expo_routes: Vec::new(),
         };
         state.refresh();
         state
@@ -795,6 +841,38 @@ impl CommandPaletteState {
         self.open = Some(OverlayKind::QuitConfirm);
     }
 
+    pub fn open_expo_routes(&mut self, routes: Vec<ExpoRoute>) {
+        self.open = Some(OverlayKind::ExpoRoutes);
+        self.query.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.expo_routes = routes;
+        self.refilter_expo_routes();
+    }
+
+    pub fn refilter_expo_routes(&mut self) {
+        let q = self.query.trim().to_lowercase();
+        self.filtered_expo_routes = self
+            .expo_routes
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                q.is_empty()
+                    || r.route.to_lowercase().contains(&q)
+                    || r.rel_path.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if self.selected >= self.filtered_expo_routes.len() {
+            self.selected = self.filtered_expo_routes.len().saturating_sub(1);
+        }
+    }
+
+    pub fn selected_expo_route(&self) -> Option<&ExpoRoute> {
+        let idx = *self.filtered_expo_routes.get(self.selected)?;
+        self.expo_routes.get(idx)
+    }
+
     pub fn close(&mut self) {
         self.open = None;
     }
@@ -843,6 +921,11 @@ impl CommandPaletteState {
             }
             Some(OverlayKind::IconThemePicker) => {
                 if self.selected + 1 < self.filtered_icon_themes.len() {
+                    self.selected += 1;
+                }
+            }
+            Some(OverlayKind::ExpoRoutes) => {
+                if self.selected + 1 < self.filtered_expo_routes.len() {
                     self.selected += 1;
                 }
             }

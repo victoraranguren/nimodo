@@ -46,6 +46,7 @@ pub struct ExplorerPrompt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityIcon {
     Explorer,
+    Tasks,
     Search,
     Git,
     Extensions,

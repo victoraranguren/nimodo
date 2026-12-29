@@ -25,6 +25,7 @@ pub fn render_overlay(
             render_file_browser(frame, area, state, theme)
         }
         OverlayKind::GoToLine => render_goto_line(frame, area, state, theme),
+        OverlayKind::ExpoRoutes => render_expo_routes(frame, area, state, theme),
         OverlayKind::ShortcutsHelp => {
             render_shortcuts_help(frame, area, state, theme);
             None
@@ -625,6 +626,116 @@ fn render_palette(
         cx.min(input_inner.x + input_inner.width.saturating_sub(1)),
         input_inner.y,
     ))
+}
+
+fn render_expo_routes(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut CommandPaletteState,
+    theme: &Theme,
+) -> Option<(u16, u16)> {
+    let modal = top_centered_rect(76, 18, area);
+    state.modal_area = modal;
+    frame.render_widget(Clear, modal);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Expo Router · Route Map (Enter to open · Esc to close) ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border_focused))
+        .style(Style::default().bg(theme.bg_modal));
+
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.height < 2 {
+        return None;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
+
+    let prompt = format!("> {}", state.query);
+    frame.render_widget(
+        Paragraph::new(prompt.as_str()).style(Style::default().fg(theme.fg).bg(theme.bg_modal)),
+        chunks[0],
+    );
+
+    let list_area = chunks[1];
+    state.list_area = list_area;
+    let visible_h = list_area.height as usize;
+    if state.selected < state.scroll {
+        state.scroll = state.selected;
+    } else if visible_h > 0 && state.selected >= state.scroll + visible_h {
+        state.scroll = state.selected + 1 - visible_h;
+    }
+
+    if state.filtered_expo_routes.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                " No Expo Router routes found (expected src/app/ or app/).",
+                Style::default().fg(theme.fg_dim),
+            ))
+            .style(Style::default().bg(theme.bg_modal)),
+            list_area,
+        );
+    } else {
+        let mut lines = Vec::with_capacity(visible_h);
+        for (offset, &route_idx) in state
+            .filtered_expo_routes
+            .iter()
+            .skip(state.scroll)
+            .take(visible_h)
+            .enumerate()
+        {
+            let Some(route) = state.expo_routes.get(route_idx) else {
+                continue;
+            };
+            let abs_idx = state.scroll + offset;
+            let is_sel = abs_idx == state.selected;
+            let bg = if is_sel {
+                theme.bg_modal_selected
+            } else {
+                theme.bg_modal
+            };
+            let tag = if route.is_layout { "LAYOUT" } else { "ROUTE " };
+            let tag_color = if route.is_layout {
+                theme.accent_secondary
+            } else {
+                theme.git_added
+            };
+            let route_col = format!(" {:<28}", route.route);
+            let avail_rel = (list_area.width as usize).saturating_sub(route_col.len() + 10);
+            let rel_clipped: String = route.rel_path.chars().take(avail_rel).collect();
+            let used = route_col.chars().count() + 8 + rel_clipped.chars().count();
+            let pad = (list_area.width as usize).saturating_sub(used);
+
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {tag} "),
+                    Style::default()
+                        .fg(tag_color)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(route_col, Style::default().fg(theme.fg).bg(bg)),
+                Span::styled(rel_clipped, Style::default().fg(theme.fg_dim).bg(bg)),
+                Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+            ]));
+        }
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(theme.bg_modal)),
+            list_area,
+        );
+    }
+
+    let cx = chunks[0].x + (prompt.chars().count() as u16).min(chunks[0].width.saturating_sub(1));
+    Some((cx, chunks[0].y))
 }
 
 fn render_goto_line(
